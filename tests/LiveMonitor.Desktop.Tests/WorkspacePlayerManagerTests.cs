@@ -268,6 +268,8 @@ public sealed class WorkspacePlayerManagerTests
 
         public int Volume { get; private set; }
 
+        public bool IsPaused { get; private set; }
+
         public bool DanmakuMasterEnabled { get; set; } = true;
 
         public bool DanmakuStickersEnabled { get; set; } = true;
@@ -314,6 +316,8 @@ public sealed class WorkspacePlayerManagerTests
         }
 
         public void SetVolume(int volume) => Volume = volume;
+
+        public void SetPaused(bool paused) => IsPaused = paused;
 
         public void SetCompactMode(bool enabled)
         {

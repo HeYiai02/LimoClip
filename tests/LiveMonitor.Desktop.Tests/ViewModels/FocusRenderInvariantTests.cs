@@ -137,6 +137,82 @@ public sealed class FocusRenderInvariantTests
             });
     }
 
+    [Fact]
+    public async Task Focus_enter_pauses_background_panes_and_exit_resumes_them()
+    {
+        LiveRoom first = null!;
+        LiveRoom second = null!;
+        await ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context =>
+            {
+                first = await ViewModelTestHarness.AddRoomAsync(context, 1, "主播一");
+                second = await ViewModelTestHarness.AddRoomAsync(context, 2, "主播二");
+            },
+            async (_, viewModel) =>
+            {
+                await viewModel.AddRoomToWorkspaceAsync(first.Id, startPlayback: false);
+                await viewModel.AddRoomToWorkspaceAsync(second.Id, startPlayback: false);
+
+                var tiles = viewModel.WorkspaceTiles.Where(tile => tile.HasRoom).ToArray();
+                Assert.Equal(2, tiles.Length);
+                var players = new RecordingWorkspacePlayer[tiles.Length];
+                for (var i = 0; i < tiles.Length; i++)
+                {
+                    players[i] = new RecordingWorkspacePlayer();
+                    tiles[i].PlayerView = players[i];
+                }
+
+                viewModel.ApplyFocusTileState(tiles[0]);
+                viewModel.PrepareFocusBackgroundPanes();
+                try
+                {
+                    // 焦点全屏只允许浮层播放器解码：后台窗格全部暂停并静音，否则隐藏窗格的
+                    // mpv 仍以 60fps 解码合成，和浮层抢 GPU，弹幕会掉到 40 多帧。
+                    Assert.All(players, player => Assert.True(player.IsPaused));
+                    Assert.All(players, player => Assert.True(player.IsMuted));
+                }
+                finally
+                {
+                    viewModel.ExitFocus();
+                }
+
+                Assert.All(players, player => Assert.False(player.IsPaused));
+                Assert.All(players, player => Assert.False(player.IsMuted));
+            });
+    }
+
+    [Fact]
+    public async Task Focus_exit_keeps_user_paused_panes_paused()
+    {
+        LiveRoom room = null!;
+        await ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context => room = await ViewModelTestHarness.AddRoomAsync(context, 1, "手动暂停主播"),
+            async (_, viewModel) =>
+            {
+                await viewModel.AddRoomToWorkspaceAsync(room.Id, startPlayback: false);
+                var tile = viewModel.WorkspaceTiles.First(tile => tile.HasRoom);
+                var player = new RecordingWorkspacePlayer();
+                player.SetPaused(true);
+                tile.PlayerView = player;
+
+                viewModel.ApplyFocusTileState(tile);
+                viewModel.PrepareFocusBackgroundPanes();
+                try
+                {
+                    Assert.True(player.IsPaused);
+                }
+                finally
+                {
+                    viewModel.ExitFocus();
+                }
+
+                // 用户进入焦点前自己暂停过的窗格，退出后保持暂停，不能被自动恢复播放。
+                Assert.True(player.IsPaused);
+            });
+    }
+
     private static DanmakuMessage CreateMessage(RoomTileViewModel tile) =>
         new(
             PlatformType.CustomStream,
@@ -160,6 +236,8 @@ public sealed class FocusRenderInvariantTests
         public bool IsMuted { get; private set; }
 
         public int Volume { get; private set; }
+
+        public bool IsPaused { get; private set; }
 
         public bool DanmakuMasterEnabled { get; set; } = true;
 
@@ -199,6 +277,8 @@ public sealed class FocusRenderInvariantTests
         public void SetMute(bool muted) => IsMuted = muted;
 
         public void SetVolume(int volume) => Volume = volume;
+
+        public void SetPaused(bool paused) => IsPaused = paused;
 
         public void SetCompactMode(bool enabled)
         {

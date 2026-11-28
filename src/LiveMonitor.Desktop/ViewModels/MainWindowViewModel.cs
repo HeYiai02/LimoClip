@@ -58,6 +58,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     private RoomTileViewModel? _focusedTile;
     private MpvPlayerView? _focusPlayer;
     private Dictionary<string, bool>? _focusMuteSnapshot;
+    private Dictionary<string, bool>? _focusPauseSnapshot;
     private Dictionary<string, bool>? _masterMuteSnapshot;
     private bool _isMasterMuted;
     private DispatcherTimer? _healthTimer;
@@ -1268,6 +1269,64 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     public void ToggleFocus(RoomTileViewModel tile) => _ = ToggleFocusAsync(tile);
 
     /// <summary>
+    /// 进入焦点前处理后台窗格：全部静音（只保留浮层声音）、暂停（焦点期间只允许一个
+    /// 播放器解码/合成，否则隐藏窗格的 mpv 仍在 60fps 抢 GPU，弹幕会掉到 40 多帧）、
+    /// 清空弹幕叠层（让共享帧循环把隐藏窗格移出）。进入前的静音/暂停状态会记录，退出时恢复。
+    /// </summary>
+    internal void PrepareFocusBackgroundPanes()
+    {
+        _focusMuteSnapshot = new Dictionary<string, bool>(StringComparer.Ordinal);
+        _focusPauseSnapshot = new Dictionary<string, bool>(StringComparer.Ordinal);
+        if (Layout is null)
+        {
+            return;
+        }
+
+        foreach (var candidate in WorkspaceDockBuilder.EnumerateTiles(Layout))
+        {
+            if (candidate.PlayerView is not { } existing)
+            {
+                continue;
+            }
+
+            _focusMuteSnapshot[candidate.PaneId] = existing.IsMuted;
+            existing.SetMute(true);
+
+            _focusPauseSnapshot[candidate.PaneId] = existing.IsPaused;
+            if (!existing.IsPaused)
+            {
+                existing.SetPaused(true);
+            }
+
+            existing.ClearDanmaku();
+        }
+    }
+
+    /// <summary>退出焦点时把进入前处于播放状态的窗格恢复播放；用户原本暂停的保持暂停。</summary>
+    private void RestoreFocusPauseState()
+    {
+        if (_focusPauseSnapshot is null)
+        {
+            return;
+        }
+
+        if (Layout is not null)
+        {
+            foreach (var candidate in WorkspaceDockBuilder.EnumerateTiles(Layout))
+            {
+                if (candidate.PlayerView is { } player
+                    && _focusPauseSnapshot.TryGetValue(candidate.PaneId, out var wasPaused)
+                    && !wasPaused)
+                {
+                    player.SetPaused(false);
+                }
+            }
+        }
+
+        _focusPauseSnapshot = null;
+    }
+
+    /// <summary>
     /// 全屏用独立 MpvPlayerView 浮层播放，避免移动原窗格的 OpenGL 控件。
     /// 原窗格播放器全部静音，只保留浮层声音。
     /// </summary>
@@ -1294,20 +1353,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             return;
         }
 
-        _focusMuteSnapshot = new Dictionary<string, bool>(StringComparer.Ordinal);
-        foreach (var candidate in WorkspaceDockBuilder.EnumerateTiles(Layout))
-        {
-            var existing = candidate.PlayerView;
-            if (existing is null)
-            {
-                continue;
-            }
-
-            _focusMuteSnapshot[candidate.PaneId] = existing.IsMuted;
-            existing.SetMute(true);
-            // 隐藏的工作区窗格不再渲染弹幕：清空叠层让共享帧循环把它们移出，恢复焦点后再重新接收。
-            existing.ClearDanmaku();
-        }
+        PrepareFocusBackgroundPanes();
 
         ApplyFocusTileState(tile);
         ShowFocusHint();
@@ -1347,6 +1393,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         var player = FocusPlayer;
         FocusPlayer = null;
         player?.Dispose();
+        RestoreFocusPauseState();
 
         if (_focusMuteSnapshot is not null && Layout is not null)
         {

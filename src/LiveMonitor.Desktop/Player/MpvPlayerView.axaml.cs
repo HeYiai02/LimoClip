@@ -151,7 +151,8 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
     /// <summary>请求上层立即刷新播放（重新取流地址并重连）。</summary>
     public void RequestRefresh() => RefreshRequested?.Invoke(this, EventArgs.Empty);
 
-    private void SetPaused(bool paused)
+    /// <summary>暂停 / 恢复播放；上层（焦点全屏）也会调用以临时释放后台窗格资源。</summary>
+    public void SetPaused(bool paused)
     {
         _paused = paused;
         _context?.SetPropertyFlag("pause", paused);
