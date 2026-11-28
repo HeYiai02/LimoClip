@@ -47,6 +47,12 @@ public interface IWorkspacePlayer : IPlayerController, IDisposable
     /// <summary>沉浸模式（桌面全屏 / 焦点模式）下由主窗口控制底部控制条的显隐。</summary>
     void SetChromeVisible(bool visible);
 
+    /// <summary>是否处于暂停状态（用户暂停或焦点模式临时暂停后台窗格）。</summary>
+    bool IsPaused { get; }
+
+    /// <summary>暂停 / 恢复播放；焦点全屏会临时暂停后台窗格以释放解码与渲染资源。</summary>
+    void SetPaused(bool paused);
+
     /// <summary>无弹幕平台（自定义清流）隐藏窗格内的弹幕开关，避免误导；不影响其他控制条元素。</summary>
     void SetDanmakuEnabled(bool enabled);
 
