@@ -391,17 +391,13 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
 
     /// <summary>
     /// 用 ffmpeg 快速统计每个分片的实际时长（只解封装、不转码）。录制期间进度回调可能滞后，
-    /// 直接用文件时长计算重叠更准；测量失败则保留原时长，交给 planner 整段保留。
+    /// 直接用文件时长计算重叠更准；单分片同样测量，既回填实际时长（例如重试合并时初始时长为 0），
+    /// 也拦截进程异常退出写坏的残缺单分片。
     /// </summary>
     private async Task<(List<RecordedSegment> Readable, List<string> Unreadable)> MeasureDurationsAsync(
         IReadOnlyList<RecordedSegment> segments,
         CancellationToken ct)
     {
-        if (segments.Count <= 1)
-        {
-            return (segments.ToList(), new List<string>());
-        }
-
         var readable = new List<RecordedSegment>(segments.Count);
         var unreadable = new List<string>();
         foreach (var segment in segments)

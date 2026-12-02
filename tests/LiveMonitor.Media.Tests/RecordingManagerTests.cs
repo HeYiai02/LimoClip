@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using LiveMonitor.Core;
 using LiveMonitor.Core.Entities;
 using LiveMonitor.Core.Enums;
@@ -1523,6 +1524,290 @@ public sealed class RecordingManagerTests
         var saved = await harness.Sessions.GetByIdAsync(session.Id);
         Assert.Equal(RecordingStatus.Failed, saved!.Status);
         Assert.Contains("磁盘被占用", saved.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task RetryMergeAsync_SinglePartWithZeroInitialDuration_ProbesAndPersistsActualDuration()
+    {
+        if (!FfmpegLocator.TryLocate(out var ffmpegPath))
+        {
+            Assert.False(
+                string.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase),
+                $"CI 环境必须能定位到 ffmpeg（FfmpegLocator.RelativePath），当前工作目录：{Environment.CurrentDirectory}");
+            return;
+        }
+
+        await using var harness = new RecordingManagerHarness(
+            segmentMergerOverride: new FfmpegSegmentMerger(ffmpegPath));
+        var videoPath = Path.Combine(harness.OutputDirectory, "2026-12-03 08-00-00-single.mkv");
+        var part1 = Path.Combine(harness.OutputDirectory, "2026-12-03 08-00-00-single.part001.mkv");
+        await CreateTestVideoAsync(ffmpegPath, part1);
+
+        var session = new RecordingSession
+        {
+            Id = Guid.NewGuid(),
+            Platform = PlatformType.Bilibili,
+            RoomId = "room-single",
+            RoomDisplayName = "单分片主播",
+            Status = RecordingStatus.Failed,
+            VideoFilePath = videoPath,
+            StartedAt = harness.Clock.Now.UtcDateTime.AddMinutes(-5),
+            DurationSeconds = 0,
+        };
+        harness.Sessions.Seed(session);
+
+        var result = await harness.Manager.RetryMergeAsync(session.Id).WaitAsync(TimeSpan.FromSeconds(15));
+
+        Assert.True(result.Merged, result.ErrorMessage);
+        Assert.InRange(result.Duration.TotalSeconds, 0.8, 1.2);
+        var saved = await harness.Sessions.GetByIdAsync(session.Id);
+        Assert.NotNull(saved);
+        Assert.Equal(RecordingStatus.Completed, saved!.Status);
+        Assert.InRange(saved.DurationSeconds, 0.8, 1.2);
+        Assert.True(File.Exists(videoPath));
+        Assert.False(File.Exists(part1));
+    }
+
+    [Fact]
+    public async Task RetryMergeAsync_ConcurrentCallsForSameSession_RejectsSecondCall()
+    {
+        await using var harness = new RecordingManagerHarness();
+        var videoPath = Path.Combine(harness.OutputDirectory, "2026-12-03 08-10-00-dup.mkv");
+        var part1 = Path.Combine(harness.OutputDirectory, "2026-12-03 08-10-00-dup.part001.mkv");
+        await File.WriteAllBytesAsync(part1, new byte[128]);
+        var session = new RecordingSession
+        {
+            Id = Guid.NewGuid(),
+            Platform = PlatformType.Bilibili,
+            RoomId = "room-dup",
+            RoomDisplayName = "并发合并主播",
+            Status = RecordingStatus.Failed,
+            VideoFilePath = videoPath,
+            StartedAt = harness.Clock.Now.UtcDateTime.AddMinutes(-5),
+        };
+        harness.Sessions.Seed(session);
+        harness.SegmentMerger.Result = new SegmentMergeResult(true, 128, null, TimeSpan.FromSeconds(5));
+
+        var mergeEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseMerge = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.SegmentMerger.BeforeMergeAsync = async () =>
+        {
+            mergeEntered.TrySetResult(true);
+            await releaseMerge.Task.ConfigureAwait(false);
+        };
+
+        var firstTask = Task.Run(() => harness.Manager.RetryMergeAsync(session.Id));
+        try
+        {
+            await mergeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var secondResult = await harness.Manager.RetryMergeAsync(session.Id).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(secondResult.Merged);
+            Assert.Contains("正在合并", secondResult.ErrorMessage);
+
+            var deleteEx = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => harness.Manager.DeleteSessionAsync(session.Id).WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Contains("正在合并", deleteEx.Message);
+        }
+        finally
+        {
+            releaseMerge.TrySetResult(true);
+        }
+
+        var firstResult = await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(firstResult.Merged);
+        Assert.Single(harness.SegmentMerger.Batches);
+    }
+
+    [Fact]
+    public async Task RetryMergeAsync_WhileDeleteInFlight_RejectsRetryMerge()
+    {
+        await using var harness = new RecordingManagerHarness();
+        var videoPath = Path.Combine(harness.OutputDirectory, "2026-12-03 08-15-00-delrace.mkv");
+        var part1 = Path.Combine(harness.OutputDirectory, "2026-12-03 08-15-00-delrace.part001.mkv");
+        await File.WriteAllBytesAsync(part1, new byte[64]);
+        var session = new RecordingSession
+        {
+            Id = Guid.NewGuid(),
+            Platform = PlatformType.Bilibili,
+            RoomId = "room-delrace",
+            RoomDisplayName = "并发删除主播",
+            Status = RecordingStatus.Failed,
+            VideoFilePath = videoPath,
+            StartedAt = harness.Clock.Now.UtcDateTime.AddMinutes(-5),
+        };
+        harness.Sessions.Seed(session);
+
+        var deleteEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDelete = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Sessions.BeforeDeleteAsync = async () =>
+        {
+            deleteEntered.TrySetResult(true);
+            await releaseDelete.Task.ConfigureAwait(false);
+        };
+
+        var deleteTask = Task.Run(() => harness.Manager.DeleteSessionAsync(session.Id));
+        try
+        {
+            await deleteEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var retryResult = await harness.Manager.RetryMergeAsync(session.Id).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(retryResult.Merged);
+            Assert.Contains("正在删除", retryResult.ErrorMessage);
+            Assert.Empty(harness.SegmentMerger.Batches);
+        }
+        finally
+        {
+            releaseDelete.TrySetResult(true);
+        }
+
+        await deleteTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(await harness.Sessions.GetByIdAsync(session.Id));
+    }
+
+    [Fact]
+    public async Task DeleteSessionAsync_UnmergedFailedSession_DeletesAllPartFilesAndSidecar()
+    {
+        await using var harness = new RecordingManagerHarness();
+        var videoPath = Path.Combine(harness.OutputDirectory, "2026-12-03 08-20-00-unmerged.mkv");
+        var danmakuPath = Path.Combine(harness.OutputDirectory, "2026-12-03 08-20-00-unmerged.jsonl");
+        var part1 = Path.Combine(harness.OutputDirectory, "2026-12-03 08-20-00-unmerged.part001.mkv");
+        var part2 = Path.Combine(harness.OutputDirectory, "2026-12-03 08-20-00-unmerged.part002.mkv");
+        var otherPart = Path.Combine(harness.OutputDirectory, "2026-12-03 08-20-00-other.part001.mkv");
+        var otherVideo = Path.Combine(harness.OutputDirectory, "2026-12-03 08-20-00-other.mkv");
+
+        await File.WriteAllTextAsync(danmakuPath, "{\"type\":\"meta\"}");
+        await File.WriteAllBytesAsync(part1, new byte[1024]);
+        await File.WriteAllBytesAsync(part2, new byte[2048]);
+        await File.WriteAllBytesAsync(otherPart, new byte[512]);
+        SegmentOffsetMapFile.Write(
+            videoPath,
+            SegmentOffsetMap.Create(
+                new[] { new RecordedSegment(part1, TimeSpan.FromSeconds(2), null) },
+                new[] { TimeSpan.Zero }));
+        SegmentOffsetMapFile.Write(
+            otherVideo,
+            SegmentOffsetMap.Create(
+                new[] { new RecordedSegment(otherPart, TimeSpan.FromSeconds(2), null) },
+                new[] { TimeSpan.Zero }));
+        var sidecarPath = SegmentOffsetMapFile.GetPath(videoPath);
+        var otherSidecarPath = SegmentOffsetMapFile.GetPath(otherVideo);
+        Assert.True(File.Exists(sidecarPath));
+        Assert.True(File.Exists(otherSidecarPath));
+
+        var session = new RecordingSession
+        {
+            Id = Guid.NewGuid(),
+            Platform = PlatformType.Bilibili,
+            RoomId = "room-unmerged",
+            RoomDisplayName = "残留分片主播",
+            Status = RecordingStatus.Failed,
+            VideoFilePath = videoPath,
+            DanmakuFilePath = danmakuPath,
+            StartedAt = harness.Clock.Now.UtcDateTime.AddMinutes(-10),
+        };
+        harness.Sessions.Seed(session);
+
+        await harness.Manager.DeleteSessionAsync(session.Id).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(File.Exists(danmakuPath));
+        Assert.False(File.Exists(part1));
+        Assert.False(File.Exists(part2));
+        Assert.False(File.Exists(sidecarPath));
+        Assert.Null(await harness.Sessions.GetByIdAsync(session.Id));
+        // 其它会话的分片与 sidecar 不受影响。
+        Assert.True(File.Exists(otherPart));
+        Assert.True(File.Exists(otherSidecarPath));
+    }
+
+    [Fact]
+    public async Task DeleteSessionAsync_WhenPartFileLocked_ThrowsAndPreservesRecordAndSidecar()
+    {
+        await using var harness = new RecordingManagerHarness();
+        var videoPath = Path.Combine(harness.OutputDirectory, "2026-12-03 08-25-00-locked.mkv");
+        var part1 = Path.Combine(harness.OutputDirectory, "2026-12-03 08-25-00-locked.part001.mkv");
+        await File.WriteAllBytesAsync(part1, new byte[512]);
+        SegmentOffsetMapFile.Write(
+            videoPath,
+            SegmentOffsetMap.Create(
+                new[] { new RecordedSegment(part1, TimeSpan.FromSeconds(2), null) },
+                new[] { TimeSpan.Zero }));
+        var sidecarPath = SegmentOffsetMapFile.GetPath(videoPath);
+
+        var session = new RecordingSession
+        {
+            Id = Guid.NewGuid(),
+            Platform = PlatformType.Bilibili,
+            RoomId = "room-locked",
+            RoomDisplayName = "占用分片主播",
+            Status = RecordingStatus.Failed,
+            VideoFilePath = videoPath,
+            StartedAt = harness.Clock.Now.UtcDateTime.AddMinutes(-10),
+        };
+        harness.Sessions.Seed(session);
+
+        using (new FileStream(part1, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => harness.Manager.DeleteSessionAsync(session.Id).WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Contains("删除录制文件失败", ex.Message);
+        }
+
+        Assert.NotNull(await harness.Sessions.GetByIdAsync(session.Id));
+        Assert.True(File.Exists(part1));
+        Assert.True(File.Exists(sidecarPath));
+    }
+
+    [Fact]
+    public async Task InitializeAsync_UnfinishedSessionWithPartFiles_RecoversTotalPartFileSize()
+    {
+        await using var harness = new RecordingManagerHarness();
+        var room = harness.AddRoom();
+        var recoveryDirectory = Path.Combine(harness.RootDirectory, "recovery-parts");
+        Directory.CreateDirectory(recoveryDirectory);
+        var videoPath = Path.Combine(recoveryDirectory, "2026-12-03 08-30-00-crash.mkv");
+        var part1 = Path.Combine(recoveryDirectory, "2026-12-03 08-30-00-crash.part001.mkv");
+        var part2 = Path.Combine(recoveryDirectory, "2026-12-03 08-30-00-crash.part002.mkv");
+        var otherPart = Path.Combine(recoveryDirectory, "2026-12-03 08-30-00-other.part001.mkv");
+        await File.WriteAllBytesAsync(part1, new byte[3072]);
+        await File.WriteAllBytesAsync(part2, new byte[5120]);
+        await File.WriteAllBytesAsync(otherPart, new byte[9999]);
+
+        var session = SeedSession(harness, room, RecordingStatus.Recording, videoPath, fileSize: 0);
+
+        await harness.InitializeAsync();
+
+        var recovered = await harness.Sessions.GetByIdAsync(session.Id);
+        Assert.NotNull(recovered);
+        Assert.Equal(RecordingStatus.Failed, recovered!.Status);
+        Assert.Equal(3072 + 5120, recovered.FileSizeBytes);
+    }
+
+    private static async Task CreateTestVideoAsync(string ffmpegPath, string outputPath)
+    {
+        var startInfo = new ProcessStartInfo(ffmpegPath)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+        };
+        foreach (var arg in new[]
+        {
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10",
+            "-c:v", "mpeg4", "-q:v", "5",
+            outputPath,
+        })
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+
+        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("无法启动 ffmpeg。");
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        _ = await stderrTask;
+        Assert.Equal(0, process.ExitCode);
+        Assert.True(File.Exists(outputPath));
     }
 
     private static RecordingSession SeedSession(

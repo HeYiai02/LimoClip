@@ -79,25 +79,28 @@ public sealed class SegmentMergerTests : IAsyncLifetime
     [Fact]
     public async Task MergeAsync_SingleSegment_MovesFileToOutput()
     {
+        if (_ffmpegPath is null)
+        {
+            return; // 本机缺少 ffmpeg 时跳过；CI 缺 ffmpeg 会在 InitializeAsync 中失败。
+        }
+
         var directory = Path.Combine(_directory, "single");
         Directory.CreateDirectory(directory);
         var partPath = Path.Combine(directory, "part-000.mkv");
-        var payload = new byte[2048];
-        Random.Shared.NextBytes(payload);
-        await File.WriteAllBytesAsync(partPath, payload);
+        await CreateTestVideoAsync(partPath);
+        var payload = await File.ReadAllBytesAsync(partPath);
 
-        // 单分片路径不会调用 ffmpeg，用不存在的可执行文件即可。
-        var merger = new FfmpegSegmentMerger(Path.Combine(_directory, "missing-ffmpeg.exe"));
+        // 单分片先用 ffmpeg 校验可读并测真实时长，随后直接 File.Move 搬移（不跑 concat）。
+        var merger = new FfmpegSegmentMerger(_ffmpegPath);
         var outputPath = Path.Combine(directory, "nested", "merged.mkv");
-        var duration = TimeSpan.FromSeconds(1.25);
 
         var result = await merger.MergeAsync(
             outputPath,
-            new[] { new RecordedSegment(partPath, duration, null) });
+            new[] { new RecordedSegment(partPath, TimeSpan.FromSeconds(1.25), null) });
 
-        Assert.True(result.Merged);
+        Assert.True(result.Merged, result.ErrorMessage);
         Assert.Null(result.ErrorMessage);
-        Assert.Equal(duration, result.Duration);
+        Assert.InRange(result.Duration.TotalSeconds, 0.8, 1.2);
         Assert.Equal(payload.Length, result.FileSizeBytes);
         Assert.True(File.Exists(outputPath));
         Assert.Equal(payload, await File.ReadAllBytesAsync(outputPath));
@@ -223,15 +226,20 @@ public sealed class SegmentMergerTests : IAsyncLifetime
     [Fact]
     public async Task MergeAsync_ZeroByteSegment_IsSkippedAndReportsWarning()
     {
+        if (_ffmpegPath is null)
+        {
+            return; // 本机缺少 ffmpeg 时跳过；CI 缺 ffmpeg 会在 InitializeAsync 中失败。
+        }
+
         var directory = Path.Combine(_directory, "zero-byte");
         Directory.CreateDirectory(directory);
         var validPath = Path.Combine(directory, "part-000.mkv");
         var zeroPath = Path.Combine(directory, "part-001.mkv");
-        await File.WriteAllBytesAsync(validPath, new byte[] { 0x11, 0x22, 0x33, 0x44 });
+        await CreateTestVideoAsync(validPath);
         await File.WriteAllBytesAsync(zeroPath, Array.Empty<byte>());
 
-        // 只剩一个可用分片时走 File.Move 快路径，不会调用 ffmpeg。
-        var merger = new FfmpegSegmentMerger(Path.Combine(_directory, "missing-ffmpeg.exe"));
+        // 剔除 0 字节分片后只剩一个有效分片：先测真实时长，再走 File.Move 快路径。
+        var merger = new FfmpegSegmentMerger(_ffmpegPath);
         var outputPath = Path.Combine(directory, "merged.mkv");
 
         var result = await merger.MergeAsync(
@@ -245,6 +253,7 @@ public sealed class SegmentMergerTests : IAsyncLifetime
         Assert.True(result.Merged, result.ErrorMessage);
         Assert.NotNull(result.Warning);
         Assert.Contains("0 字节", result.Warning);
+        Assert.InRange(result.Duration.TotalSeconds, 0.8, 1.2);
         Assert.True(File.Exists(outputPath));
         Assert.False(File.Exists(validPath));
         // 被跳过的 0 字节分片原样保留，便于排查。
@@ -290,6 +299,63 @@ public sealed class SegmentMergerTests : IAsyncLifetime
         Assert.False(File.Exists(firstPath));
         Assert.False(File.Exists(secondPath));
         Assert.True(File.Exists(corruptPath), "降级合并应保留损坏的末尾分片供排查。");
+    }
+
+    [Fact]
+    public async Task MergeAsync_SingleSegment_WithZeroDuration_MeasuresActualDuration()
+    {
+        if (_ffmpegPath is null)
+        {
+            return; // 本机缺少 ffmpeg 时跳过；CI 缺 ffmpeg 会在 InitializeAsync 中失败。
+        }
+
+        var directory = Path.Combine(_directory, "single-probe");
+        Directory.CreateDirectory(directory);
+        var partPath = Path.Combine(directory, "part-000.mkv");
+        await CreateTestVideoAsync(partPath);
+        var expectedBytes = await File.ReadAllBytesAsync(partPath);
+
+        var merger = new FfmpegSegmentMerger(_ffmpegPath);
+        var outputPath = Path.Combine(directory, "merged.mkv");
+
+        var result = await merger.MergeAsync(
+            outputPath,
+            new[] { new RecordedSegment(partPath, TimeSpan.Zero, null) });
+
+        Assert.True(result.Merged, result.ErrorMessage);
+        Assert.InRange(result.Duration.TotalSeconds, 0.8, 1.2);
+        Assert.Equal(expectedBytes.Length, result.FileSizeBytes);
+        Assert.True(File.Exists(outputPath));
+        Assert.Equal(expectedBytes, await File.ReadAllBytesAsync(outputPath));
+        Assert.False(File.Exists(partPath));
+    }
+
+    [Fact]
+    public async Task MergeAsync_SingleSegment_CorruptFile_FailsAndKeepsOriginalPart()
+    {
+        if (_ffmpegPath is null)
+        {
+            return; // 本机缺少 ffmpeg 时跳过；CI 缺 ffmpeg 会在 InitializeAsync 中失败。
+        }
+
+        var directory = Path.Combine(_directory, "single-corrupt");
+        Directory.CreateDirectory(directory);
+        var partPath = Path.Combine(directory, "part-000.mkv");
+        var corruptBytes = new byte[] { 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02 };
+        await File.WriteAllBytesAsync(partPath, corruptBytes);
+
+        var merger = new FfmpegSegmentMerger(_ffmpegPath);
+        var outputPath = Path.Combine(directory, "merged.mkv");
+
+        var result = await merger.MergeAsync(
+            outputPath,
+            new[] { new RecordedSegment(partPath, TimeSpan.Zero, null) });
+
+        Assert.False(result.Merged);
+        Assert.Equal("分片均无法解析，已保留原文件。", result.ErrorMessage);
+        Assert.Equal(corruptBytes.Length, result.FileSizeBytes);
+        Assert.True(File.Exists(partPath));
+        Assert.False(File.Exists(outputPath));
     }
 
     private async Task CreateTestVideoAsync(string path)

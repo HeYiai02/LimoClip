@@ -212,14 +212,21 @@ internal sealed class FakeRecordingSessionRepository : IRecordingSessionReposito
         }
     }
 
-    public Task DeleteAsync(Guid id, CancellationToken ct = default)
+    /// <summary>DeleteAsync 删库前的可选异步钩子：用于制造「删除会话进行中」的并发窗口。</summary>
+    public Func<Task>? BeforeDeleteAsync { get; set; }
+
+    public async Task DeleteAsync(Guid id, CancellationToken ct = default)
     {
+        var hook = BeforeDeleteAsync;
+        if (hook is not null)
+        {
+            await hook().ConfigureAwait(false);
+        }
+
         lock (_sync)
         {
             _sessions.Remove(id);
         }
-
-        return Task.CompletedTask;
     }
 
     public void Seed(RecordingSession session)
@@ -519,7 +526,8 @@ internal sealed class RecordingManagerHarness : IAsyncDisposable
         TimeSpan? pollIntervalOverride = null,
         bool readPollIntervalFromSettings = false,
         bool useGlobalDirectoryOverride = true,
-        Func<TimeSpan, CancellationToken, Task>? delay = null)
+        Func<TimeSpan, CancellationToken, Task>? delay = null,
+        ISegmentMerger? segmentMergerOverride = null)
     {
         RootDirectory = Path.Combine(
             Path.GetTempPath(),
@@ -551,7 +559,7 @@ internal sealed class RecordingManagerHarness : IAsyncDisposable
                 ? null
                 : pollIntervalOverride ?? TimeSpan.FromMinutes(60),
             delay: delay,
-            segmentMerger: SegmentMerger);
+            segmentMerger: segmentMergerOverride ?? SegmentMerger);
 
         Manager.ProgressUpdated += (roomId, progress) =>
         {

@@ -76,6 +76,8 @@ public sealed class RecordingManager
     private readonly Dictionary<Guid, RecordingSessionWorker> _active = new();
     private readonly Dictionary<Guid, RetryState> _retries = new();
     private readonly HashSet<Guid> _suppressedRooms = new();
+    private readonly HashSet<Guid> _mergingSessions = new();
+    private readonly HashSet<Guid> _deletingSessions = new();
     private readonly SemaphoreSlim _startGate = new(1, 1);
 
     private CancellationTokenSource? _lifetimeCts;
@@ -419,33 +421,83 @@ public sealed class RecordingManager
     }
 
     /// <summary>
-    /// 删除一条历史会话记录及其本地文件（先删文件，文件删除失败则保留记录并抛异常）。
-    /// 正在录制的会话不允许删除。
+    /// 删除一条历史会话记录及其本地文件（含主录像、弹幕、残留 <c>.partNNN</c> 分片与 <c>.offsets.json</c>；
+    /// 先删文件，文件删除失败则保留记录并抛异常）。正在录制、合并或删除中的会话不允许重复操作。
     /// </summary>
     public async Task DeleteSessionAsync(Guid sessionId, CancellationToken ct = default)
     {
-        var session = await _sessions.GetByIdAsync(sessionId, ct).ConfigureAwait(false)
-                      ?? throw new KeyNotFoundException($"录制会话不存在：{sessionId}。");
-
         lock (_gate)
         {
             if (_active.Values.Any(worker => worker.Session.Id == sessionId))
             {
                 throw new InvalidOperationException("该录制会话仍在进行中，请先停止录制再删除记录。");
             }
+
+            if (_mergingSessions.Contains(sessionId))
+            {
+                throw new InvalidOperationException("该录制会话正在合并中，请等待合并完成后再删除记录。");
+            }
+
+            if (!_deletingSessions.Add(sessionId))
+            {
+                throw new InvalidOperationException("该录制会话正在删除中，请勿重复操作。");
+            }
         }
 
-        var failures = new List<string>();
-        DeleteFileIfExists(session.VideoFilePath, failures);
-        DeleteFileIfExists(session.DanmakuFilePath, failures);
-        if (failures.Count > 0)
+        try
         {
-            throw new InvalidOperationException(
-                $"删除录制文件失败，记录已保留：{string.Join("；", failures)}");
-        }
+            var session = await _sessions.GetByIdAsync(sessionId, ct).ConfigureAwait(false)
+                          ?? throw new KeyNotFoundException($"录制会话不存在：{sessionId}。");
 
-        await _sessions.DeleteAsync(sessionId, ct).ConfigureAwait(false);
-        _log($"已删除录制记录及文件：{session.RoomDisplayName}（{session.VideoFilePath}）");
+            var failures = new List<string>();
+            DeleteFileIfExists(session.VideoFilePath, failures);
+            DeleteFileIfExists(session.DanmakuFilePath, failures);
+
+            if (!string.IsNullOrWhiteSpace(session.VideoFilePath))
+            {
+                var videoDirectory = Path.GetDirectoryName(session.VideoFilePath);
+                if (!string.IsNullOrWhiteSpace(videoDirectory) && Directory.Exists(videoDirectory))
+                {
+                    List<RecordedSegment> parts;
+                    try
+                    {
+                        parts = FindRecordedParts(session.VideoFilePath, videoDirectory);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                    {
+                        failures.Add($"{videoDirectory}（枚举分片失败：{ex.Message}）");
+                        _log($"删除录制记录时枚举分片失败（{videoDirectory}）：{ex.Message}");
+                        parts = new List<RecordedSegment>();
+                    }
+
+                    foreach (var part in parts)
+                    {
+                        DeleteFileIfExists(part.Path, failures);
+                    }
+                }
+            }
+
+            if (failures.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    $"删除录制文件失败，记录已保留：{string.Join("；", failures)}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(session.VideoFilePath))
+            {
+                SegmentOffsetMapFile.TryDelete(session.VideoFilePath);
+            }
+
+            await _sessions.DeleteAsync(sessionId, ct).ConfigureAwait(false);
+            _log($"已删除录制记录及文件：{session.RoomDisplayName}（{session.VideoFilePath}）");
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _deletingSessions.Remove(sessionId);
+            }
+        }
     }
 
     /// <summary>格式化直播间展示名（#序号 主播名），供界面与日志复用。</summary>
@@ -1034,6 +1086,11 @@ public sealed class RecordingManager
             session.EndedAt = _clock().UtcDateTime;
             session.ErrorMessage = "程序异常退出，录制未正常收尾，文件可能不完整。";
             var fileSize = RecordingSessionWorker.TryGetFileLength(session.VideoFilePath);
+            if (fileSize <= 0 && !string.IsNullOrWhiteSpace(session.VideoFilePath))
+            {
+                fileSize = TryGetRecordedPartsTotalLength(session.VideoFilePath);
+            }
+
             if (fileSize > session.FileSizeBytes)
             {
                 session.FileSizeBytes = fileSize;
@@ -1043,6 +1100,31 @@ public sealed class RecordingManager
         }
 
         _log($"崩溃恢复：已把 {unfinished.Count} 个未收尾的录制会话标记为 Failed。");
+    }
+
+    private static long TryGetRecordedPartsTotalLength(string videoFilePath)
+    {
+        try
+        {
+            var directory = Path.GetDirectoryName(videoFilePath);
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                return 0;
+            }
+
+            var parts = FindRecordedParts(videoFilePath, directory);
+            long total = 0;
+            foreach (var part in parts)
+            {
+                total += RecordingSessionWorker.TryGetFileLength(part.Path);
+            }
+
+            return total;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return 0;
+        }
     }
 
     /// <summary>
@@ -1056,105 +1138,142 @@ public sealed class RecordingManager
             return new SegmentMergeResult(false, 0, "录制引擎已释放。", TimeSpan.Zero);
         }
 
-        RecordingSession? session;
+        lock (_gate)
+        {
+            if (_active.Values.Any(worker => worker.Session.Id == sessionId))
+            {
+                return new SegmentMergeResult(false, 0, "该录制仍在进行中，请先停止录制再重试合并。", TimeSpan.Zero);
+            }
+
+            if (_deletingSessions.Contains(sessionId))
+            {
+                return new SegmentMergeResult(false, 0, "该录制会话正在删除中，无法重试合并。", TimeSpan.Zero);
+            }
+
+            if (!_mergingSessions.Add(sessionId))
+            {
+                return new SegmentMergeResult(false, 0, "该录制会话正在合并中，请勿重复操作。", TimeSpan.Zero);
+            }
+        }
+
         try
         {
-            session = await _sessions.GetByIdAsync(sessionId, ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return new SegmentMergeResult(false, 0, $"读取录制会话失败：{ex.Message}", TimeSpan.Zero);
-        }
+            RecordingSession? session;
+            try
+            {
+                session = await _sessions.GetByIdAsync(sessionId, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new SegmentMergeResult(false, 0, $"读取录制会话失败：{ex.Message}", TimeSpan.Zero);
+            }
 
-        if (session is null)
-        {
-            return new SegmentMergeResult(false, 0, "录制会话不存在。", TimeSpan.Zero);
-        }
+            if (session is null)
+            {
+                return new SegmentMergeResult(false, 0, "录制会话不存在。", TimeSpan.Zero);
+            }
 
-        if (session.Status is RecordingStatus.Starting or RecordingStatus.Recording or RecordingStatus.Stopping)
-        {
-            return new SegmentMergeResult(false, 0, "该录制仍在进行中，请先停止录制再重试合并。", TimeSpan.Zero);
-        }
+            if (session.Status is RecordingStatus.Starting or RecordingStatus.Recording or RecordingStatus.Stopping)
+            {
+                return new SegmentMergeResult(false, 0, "该录制仍在进行中，请先停止录制再重试合并。", TimeSpan.Zero);
+            }
 
-        if (string.IsNullOrWhiteSpace(session.VideoFilePath))
-        {
-            return new SegmentMergeResult(false, 0, "会话没有录像文件路径。", TimeSpan.Zero);
-        }
+            if (string.IsNullOrWhiteSpace(session.VideoFilePath))
+            {
+                return new SegmentMergeResult(false, 0, "会话没有录像文件路径。", TimeSpan.Zero);
+            }
 
-        var directory = Path.GetDirectoryName(session.VideoFilePath);
-        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
-        {
-            return new SegmentMergeResult(false, 0, "录制目录不存在，分片可能已被移动或删除。", TimeSpan.Zero);
-        }
+            var directory = Path.GetDirectoryName(session.VideoFilePath);
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                return new SegmentMergeResult(false, 0, "录制目录不存在，分片可能已被移动或删除。", TimeSpan.Zero);
+            }
 
-        List<RecordedSegment> parts;
-        try
-        {
-            parts = FindRecordedParts(session.VideoFilePath, directory);
-        }
-        catch (Exception ex)
-        {
-            return new SegmentMergeResult(false, 0, $"枚举录制分片失败：{ex.Message}", TimeSpan.Zero);
-        }
+            List<RecordedSegment> parts;
+            try
+            {
+                parts = FindRecordedParts(session.VideoFilePath, directory);
+            }
+            catch (Exception ex)
+            {
+                return new SegmentMergeResult(false, 0, $"枚举录制分片失败：{ex.Message}", TimeSpan.Zero);
+            }
 
-        if (parts.Count == 0)
-        {
-            return new SegmentMergeResult(false, 0, "没有找到可合并的录制分片（.partNNN）。", TimeSpan.Zero);
-        }
+            if (parts.Count == 0)
+            {
+                return new SegmentMergeResult(false, 0, "没有找到可合并的录制分片（.partNNN）。", TimeSpan.Zero);
+            }
 
-        ISegmentMerger merger;
-        try
-        {
-            merger = _workerContext.SegmentMerger ?? new FfmpegSegmentMerger(FfmpegLocator.Locate(), _log);
-        }
-        catch (Exception ex)
-        {
-            return new SegmentMergeResult(false, 0, $"未找到可用于合并分片的 ffmpeg：{ex.Message}", TimeSpan.Zero);
-        }
+            ISegmentMerger merger;
+            try
+            {
+                merger = _workerContext.SegmentMerger ?? new FfmpegSegmentMerger(FfmpegLocator.Locate(), _log);
+            }
+            catch (Exception ex)
+            {
+                return new SegmentMergeResult(false, 0, $"未找到可用于合并分片的 ffmpeg：{ex.Message}", TimeSpan.Zero);
+            }
 
-        SegmentMergeResult result;
-        try
-        {
-            result = await merger.MergeAsync(session.VideoFilePath, parts, ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            result = new SegmentMergeResult(false, 0, $"合并分片异常：{ex.Message}", TimeSpan.Zero);
-        }
+            SegmentMergeResult result;
+            try
+            {
+                result = await merger.MergeAsync(session.VideoFilePath, parts, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                result = new SegmentMergeResult(false, 0, $"合并分片异常：{ex.Message}", TimeSpan.Zero);
+            }
 
-        if (result.Merged)
-        {
-            session.Status = RecordingStatus.Completed;
-            session.DurationSeconds = result.Duration.TotalSeconds;
-            session.FileSizeBytes = result.FileSizeBytes;
-            session.ErrorMessage = result.Warning;
+            if (result.Merged)
+            {
+                session.Status = RecordingStatus.Completed;
+                if (result.Duration > TimeSpan.Zero)
+                {
+                    session.DurationSeconds = result.Duration.TotalSeconds;
+                }
+
+                session.FileSizeBytes = result.FileSizeBytes;
+                session.ErrorMessage = result.Warning;
+            }
+            else
+            {
+                session.ErrorMessage = $"重试合并失败：{result.ErrorMessage}（{parts.Count} 个分片已保留在录制目录）";
+            }
+
+            await SafeUpdateSessionAsync(session, "回写重试合并结果").ConfigureAwait(false);
+
+            _log(result.Merged
+                ? $"重试合并成功（{session.RoomDisplayName}）：{parts.Count} 个分片 → {result.FileSizeBytes / 1024d / 1024d:0.0} MB"
+                : $"重试合并失败（{session.RoomDisplayName}）：{result.ErrorMessage}");
+
+            return result;
         }
-        else
+        finally
         {
-            session.ErrorMessage = $"重试合并失败：{result.ErrorMessage}（{parts.Count} 个分片已保留在录制目录）";
+            lock (_gate)
+            {
+                _mergingSessions.Remove(sessionId);
+            }
         }
-
-        await SafeUpdateSessionAsync(session, "回写重试合并结果").ConfigureAwait(false);
-
-        _log(result.Merged
-            ? $"重试合并成功（{session.RoomDisplayName}）：{parts.Count} 个分片 → {result.FileSizeBytes / 1024d / 1024d:0.0} MB"
-            : $"重试合并失败（{session.RoomDisplayName}）：{result.ErrorMessage}");
-
-        return result;
     }
 
     /// <summary>按 <c>{name}.partNNN</c> 枚举同一会话的分片并按编号升序排列。</summary>
     internal static List<RecordedSegment> FindRecordedParts(string videoFilePath, string directory)
     {
         var name = Path.GetFileNameWithoutExtension(videoFilePath);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return new List<RecordedSegment>();
+        }
+
         var prefix = name + ".part";
         var parts = new List<(int Number, string Path)>();
         foreach (var path in Directory.EnumerateFiles(directory, $"{name}.part*"))
