@@ -273,13 +273,18 @@ public sealed class ClipAsrViewModelTests
     [Fact]
     public async Task CancelAsr_WhileRunning_ReportsCancelledAndClearsError()
     {
+        // 取消后先让转写保持挂起、由测试显式放行：这样「正在取消…」是稳定可观测的中间态。
+        // 旧写法在取消令牌上等 Task.Delay(Infinite, ct)，取消续体可能抢在下一条断言前跑完收尾，
+        // 在高负载机器上偶发把状态直接改成「已取消」（已在 Antigravity 的 CI 式全量运行中复现过）。
         var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var provider = new ScriptedAsrProvider
         {
             Handler = async (_, _, _, ct) =>
             {
                 started.TrySetResult(true);
-                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                await release.Task;
+                ct.ThrowIfCancellationRequested();
                 return CreateResult(TimeSpan.Zero, TimeSpan.Zero, string.Empty);
             }
         };
@@ -293,6 +298,7 @@ public sealed class ClipAsrViewModelTests
         viewModel.CancelAsrCommand.Execute(null);
         Assert.Equal("正在取消…", viewModel.StatusText);
 
+        release.TrySetResult(true);
         await running;
 
         Assert.False(viewModel.IsRunning);
