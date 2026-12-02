@@ -11,7 +11,8 @@
 
 仓库内置了便携 .NET SDK（`.dotnet/`，已被 git 忽略），不要依赖全局 `dotnet`，也不要改动 `global.json` 的 SDK 版本策略。
 
-- SDK 查找顺序（`scripts/dev-dotnet.ps1` 自动解析，可用 `LIMOCLIP_DOTNET` 覆盖）：C 盘投放副本 `%LOCALAPPDATA%\LimoClip\dotnet` > 仓库内 `.dotnet/` > PATH 上的全局 dotnet。原因：在 Antigravity IDE 的命令执行环境里，从 E: 盘加载 `coreclr.dll` 会失败（`Failed to load the dll ... HRESULT: 0x8007045A`），同一套 SDK 原样放到 C 盘即可运行；本机已按此投放副本，其他机器没有副本时会自动回落到 `.dotnet/`。
+- **工作区位置**：以 `E:\code\limoclip` 为准（2026-12-03 从 `E:\code\liveSurveilance` 整体迁移）。原目录在 Antigravity IDE 的命令执行环境里无法启动**任何位于该目录下的 exe**（`.dotnet` 的 `coreclr.dll` 报 `0x8007045A`，`ffmpeg` / `testhost` 报 `0xC0000142`），清掉目录 ACL 异常项后仍复现；同一套文件放到 `E:\code\limoclip` 后构建与全量 3324 测试全部通过。原目录只作只读备份，不要继续编辑。
+- SDK 查找顺序（`scripts/dev-dotnet.ps1` 自动解析，逐个探测 `--version`，失败自动回退，可用 `LIMOCLIP_DOTNET` 覆盖）：仓库内 `.dotnet/` > C 盘投放副本 `%LOCALAPPDATA%\LimoClip\dotnet` > PATH 上的全局 dotnet。正常情况下完全使用仓库内 SDK；C 盘副本只在仓库 SDK 无法运行时兜底。
 
 ```powershell
 # 统一入口：scripts/dev-dotnet.ps1 会设置 DOTNET_ROOT / NUGET_PACKAGES / TEMP 等环境变量
@@ -44,7 +45,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 test 
 
 ## 代码与文件约定
 
-- 源文件换行统一为 **LF**（`git ls-files --eol` 可核对）。不要用脚本整文件重写导致换行符 churn；提交前用 `git diff --ignore-cr-at-eol --stat` 自查，diff 应与真实改动一致。
+- 源文件换行统一为 **LF**（`git ls-files --eol` 可核对）。不要用脚本整文件重写导致换行符 churn；提交前用 `git diff --ignore-cr-at-eol --stat` 自查，diff 应与真实改动一致。注意：ACP / 编辑类工具写文件会产出 CRLF，改完必须归一化回 LF（`python` 读入后 `\r\n`→`\n` 再写回，保留原 BOM 策略）。
 - 非 ASCII 的 PowerShell 脚本需要 **UTF-8 BOM**（Windows PowerShell 5.1 否则按 ANSI 解析报语法错误）；C# / md 等文本文件用无 BOM UTF-8。
 - 注释、状态文案、测试说明用中文，风格与相邻代码保持一致；不引入无意义的格式化噪声。
 - 不手工编辑 `obj/`、`bin/`、`.cache/`、`.dotnet/`、`.dev/`、`tools/` 等生成或本地目录（均已忽略或为工具目录）。

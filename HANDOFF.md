@@ -4,9 +4,9 @@
 
 ## 一句话现状
 
-- 仓库 `E:\code\liveSurveilance`，分支 `feat/pr1-p0-fixes`，HEAD `357313d`（基于 main `8788aaf`），**尚未 push**。
+- 工作区 **`E:\code\limoclip`**（2026-12-03 从 `E:\code\liveSurveilance` 迁移，原目录仅作只读备份），分支 `feat/pr1-p0-fixes`，**尚未 push**。
 - 深度 Code Review 清单的 **PR1（8 项 P0）已全部修完并提交**（22 文件，1440 insertions / 112 deletions），21 个新增回归单测全部"先红后绿"，Release 全量测试 **3324 / 3324 通过**。
-- 交接材料（`AGENTS.md`、`HANDOFF.md`、`scripts/dev-dotnet.ps1`、清单原文）也在同一提交中。当前工作区只有 `scripts/dev-dotnet.ps1` 的 SDK 查找顺序调整（见下方「Antigravity IDE 环境」）。
+- 交接材料（`AGENTS.md`、`HANDOFF.md`、`scripts/dev-dotnet.ps1`、清单原文）已随 PR1 提交；之后补了工作区迁移、SDK 健康检查回退、一个 flaky 测试修复（见下方「Antigravity IDE 环境」）。
 - 下一步：按 `docs/LimoClip 深度 Code Review 修复与回归测试清单.md` 做 **PR2（12 项 P1）→ PR3（9 项 P1/P2）**。
 
 ## 先用 3 条命令确认现状
@@ -87,19 +87,22 @@ git diff --ignore-cr-at-eol --stat
 - 带中文的 `.ps1` 必须存 **UTF-8 BOM**，否则 Windows PowerShell 5.1 按 ANSI 解析直接语法错误（`scripts/dev-dotnet.ps1` 已带 BOM）。
 - 布局类用例要清空测试房间 `RawUrl`：否则每个播放器起播会等约 5s 探测超时，4 路白耗 20s。
 - 时序测试用 `TaskCompletionSource` 卡在中间步骤 + `WaitUntilAsync` 轮询；红灯校验可靠的姿势是 `git stash push -- <源码文件>` 后重跑，再 `git stash pop`（PR1 八项都这样验证过）。
+- **不要断言异步操作收尾后的中间态**：例如「取消后立刻断言状态=正在取消…」，取消续体可能抢先跑完把状态改成终态。正确姿势是用 TCS 让任务保持挂起、由测试显式放行，再断言中间态（参考 `ClipAsrViewModelTests.CancelAsr_WhileRunning_ReportsCancelledAndClearsError`）。
+- 用 ACP / 编辑类工具改文件后，文件会变成 CRLF：必须归一化回 LF，否则 `git diff` 整文件 churn（本仓库踩过两次）；`git diff --ignore-cr-at-eol --stat` 与普通 diff 统计应一致。
 - 工作区有 2 条历史遗留 stash（`program-cs-eol-revert`、`danmaku-diagnostics-temp`），与本次改动无关，不要动。
 
-## Antigravity IDE 环境（2026-12-02 排查结论，重要）
+## Antigravity IDE 环境（2026-12-03 最终结论，重要）
 
-- 现象：在 Antigravity IDE 里执行 `scripts/dev-dotnet.ps1`（或直接跑 `.dotnet\dotnet.exe`）必然失败：
-  `Failed to load the dll from [E:\code\liveSurveilance\.dotnet\shared\Microsoft.NETCore.App\8.0.34\coreclr.dll], HRESULT: 0x8007045A`；
-  连带 `dotnet build` / `dotnet test` 全部不可用。而同一台机、同一套 SDK 在普通终端（VS Code 终端、DSH、cmd）里完全正常，全量 3324 测试可过。
-- 排查结论：与终端沙箱开关无关（项目权限设为 Turbo、`enableTerminalSandbox=false` 后仍复现）。Antigravity 的命令执行环境里，**从 E: 盘加载 `coreclr.dll` 会失败**；把同一套便携 SDK 原样复制到 C 盘（`%LOCALAPPDATA%\LimoClip\dotnet`）后，`dotnet.exe --version` 立即正常（8.0.428），沙箱也无需再关。
+- 现象：在 Antigravity IDE 里执行 `scripts/dev-dotnet.ps1` 必然失败：`.dotnet` 的 `coreclr.dll` 报
+  `Failed to load the dll ... HRESULT: 0x8007045A`；随后 `testhost.exe` / `tools\ffmpeg\ffmpeg.exe` 报 `0xC0000142`；
+  而同一台机、同一套文件在普通终端（cmd、PowerShell、DSH）里完全正常。
+- 排查过程：与终端沙箱开关无关（Turbo、`enableTerminalSandbox=false` 后仍复现）；不是整盘问题（`E:\limoclip-probe\ffmpeg.exe`、`F:\limoclip-probe\ffmpeg.exe` 都能运行）；junction 指回原目录仍失败（问题跟目录走）；原目录 ACL 里确有异常项（Deny Everyone 删除子目录 + 无法解析的 `S-1-4-*` 只写无执行 SID），但删除并复查干净后**仍然失败**。
+- 最终方案：整体迁移到干净目录 **`E:\code\limoclip`**（同盘、同盘符，`robocopy` 复制，排除 `.cache/` 与 `artifacts/`），迁移后构建 0 错误、全量 **3324 通过**；Antigravity 打开该目录后 dotnet / ffmpeg / build 全部正常。根因未定（疑似 IDE/安全组件按目录建立的隔离状态），不再深挖；原目录 `E:\code\liveSurveilance` 保持原样作为只读备份，不要继续编辑。
 - 已做的调整：
-  - 便携 SDK 副本投放到 C 盘：`%LOCALAPPDATA%\LimoClip\dotnet`（由 `E:\code\liveSurveilance\.dotnet` 原样复制，约 726 MB，机器级、不进 Git）；
-  - `scripts/dev-dotnet.ps1` 的 SDK 查找顺序改为：`LIMOCLIP_DOTNET` 覆盖 > C 盘副本 > 仓库内 `.dotnet` > PATH 上的全局 dotnet，因此普通终端与 Antigravity 共用同一入口，无需额外参数；
-  - 验证方式：把仓库 `.dotnet\dotnet.exe` 临时改名后脚本仍能 `--version` / `build`（证明走的是 C 盘副本），`build LiveMonitor.sln -c Release --no-restore` → 0 错误、约 13s。
-- 接手注意：如果换机器/换盘符后再次出现 `0x8007045A`，先把 `.dotnet` 复制到该盘之外可执行的位置（如 `%LOCALAPPDATA%`），再跑 `scripts/dev-dotnet.ps1 --version` 确认。不要在 Antigravity 里改安全环境变量或用编码命令绕过限制（官方与用户均明确禁止）。
+  - `scripts/dev-dotnet.ps1`：SDK 查找改为「`LIMOCLIP_DOTNET` 覆盖 > 仓库内 `.dotnet`（先探测 `--version`）> C 盘投放副本 `%LOCALAPPDATA%\LimoClip\dotnet` > PATH」，不可用时自动回退；C 盘副本保留作兜底，仓内 SDK 正常时不依赖它。
+  - 验证方式：把仓库 `.dotnet` 改名后脚本自动回退到 C 盘副本仍 `--version` = 8.0.428；正常路径下 `build LiveMonitor.sln -c Release --no-restore` = 0 错误。
+- 顺手修复的 flaky 测试：`ClipAsrViewModelTests.CancelAsr_WhileRunning_ReportsCancelledAndClearsError` 在 Antigravity 的全量运行中偶发（取消续体可能抢在断言前收尾，把「正在取消…」直接改成「已取消」）。已改为用 `TaskCompletionSource` 卡住转写、由测试显式放行，消除对线程池调度的依赖。
+- 接手注意：如果换机器/换目录后再次出现 `0x8007045A`，优先换一个干净目录并确认「该目录内的 exe 能启动」，再跑 `scripts/dev-dotnet.ps1 --version`。不要在 Antigravity 里改安全环境变量或用编码命令绕过限制（官方与用户均明确禁止）。
 
 ## PR2 路线图（12 项 P1，标题摘自清单）
 

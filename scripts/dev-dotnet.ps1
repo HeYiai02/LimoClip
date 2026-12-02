@@ -4,9 +4,10 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 --version
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 build LiveMonitor.sln -c Release --no-restore
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 test tests/LiveMonitor.Media.Tests/LiveMonitor.Media.Tests.csproj -c Release --no-build --filter "FullyQualifiedName~RecordingManagerTests"
-# SDK 查找顺序：LIMOCLIP_DOTNET 覆盖 > C 盘投放副本(%LOCALAPPDATA%\LimoClip\dotnet) > 仓库内 .dotnet > PATH 上的 dotnet。
-# 背景：Antigravity IDE 的命令执行环境从 E: 盘加载 coreclr.dll 会失败（HRESULT: 0x8007045A），
-# 把同一套 SDK 原样放到 C 盘即可运行；详见 AGENTS.md「构建与测试」。
+# SDK 查找顺序（逐个探测能否运行，失败自动回退）：LIMOCLIP_DOTNET 覆盖 > 仓库内 .dotnet > C 盘投放副本 > PATH 上的全局 dotnet。
+# 背景：Antigravity IDE 的命令执行环境在个别工作区目录里无法加载/启动位于该目录内的 exe
+# （coreclr.dll 报 0x8007045A、ffmpeg/testhost 报 0xC0000142）；把仓库搬到正常目录后仓库内 .dotnet 即可用，
+# C 盘投放副本只作为兜底。详见 AGENTS.md「构建与测试」。
 param(
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]] $RemainingArgs
@@ -15,20 +16,37 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
-$stagedDotnet = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'LimoClip\dotnet\dotnet.exe'
-$repoDotnet = Join-Path $root '.dotnet\dotnet.exe'
-if ($env:LIMOCLIP_DOTNET -and (Test-Path $env:LIMOCLIP_DOTNET)) {
-    $dotnet = $env:LIMOCLIP_DOTNET
-} elseif (Test-Path $stagedDotnet) {
-    $dotnet = $stagedDotnet
-} elseif (Test-Path $repoDotnet) {
-    $dotnet = $repoDotnet
-} else {
-    $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-    if (-not $dotnet) {
-        throw "未找到 .NET SDK：请把便携 SDK 解压到 $repoDotnet，或安装全局 dotnet（见 AGENTS.md）"
+function Test-DotnetUsable {
+    param([string] $Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+        return $false
+    }
+
+    try {
+        & $Path --version *> $null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
     }
 }
+
+$stagedDotnet = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'LimoClip\dotnet\dotnet.exe'
+$repoDotnet = Join-Path $root '.dotnet\dotnet.exe'
+$dotnet = $null
+foreach ($candidate in @($env:LIMOCLIP_DOTNET, $repoDotnet, $stagedDotnet)) {
+    if (Test-DotnetUsable -Path $candidate) {
+        $dotnet = $candidate
+        break
+    }
+}
+
+if (-not $dotnet) {
+    $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $dotnet) {
+        throw "未找到可用的 .NET SDK：请把便携 SDK 解压到 $repoDotnet，或安装全局 dotnet（见 AGENTS.md）"
+    }
+}
+
 $dotnetRoot = Split-Path -Parent $dotnet
 
 # 工程文件里 UseWindowsForms/UseWPF/WebView2 等依赖的 NuGet 包已离线还原在 .nuget/packages。
