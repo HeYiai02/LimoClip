@@ -11,13 +11,15 @@
 
 仓库内置了便携 .NET SDK（`.dotnet/`，已被 git 忽略），不要依赖全局 `dotnet`，也不要改动 `global.json` 的 SDK 版本策略。
 
+- SDK 查找顺序（`scripts/dev-dotnet.ps1` 自动解析，可用 `LIMOCLIP_DOTNET` 覆盖）：C 盘投放副本 `%LOCALAPPDATA%\LimoClip\dotnet` > 仓库内 `.dotnet/` > PATH 上的全局 dotnet。原因：在 Antigravity IDE 的命令执行环境里，从 E: 盘加载 `coreclr.dll` 会失败（`Failed to load the dll ... HRESULT: 0x8007045A`），同一套 SDK 原样放到 C 盘即可运行；本机已按此投放副本，其他机器没有副本时会自动回落到 `.dotnet/`。
+
 ```powershell
 # 统一入口：scripts/dev-dotnet.ps1 会设置 DOTNET_ROOT / NUGET_PACKAGES / TEMP 等环境变量
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 build LiveMonitor.sln -c Release --no-restore
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 test LiveMonitor.sln -c Release --no-build
 ```
 
-- 环境变量的作用：`DOTNET_ROOT=.dotnet`、`DOTNET_CLI_HOME=.dotnet-home`、`NUGET_PACKAGES=.nuget/packages`、`TEMP/TMP/APPDATA/LOCALAPPDATA` 都指到仓库内目录；否则 MSBuild 会因系统临时目录不可写报 `MSB1025`。
+- 环境变量的作用：`DOTNET_ROOT=<解析到的 SDK 目录>`、`DOTNET_CLI_HOME=.dotnet-home`、`NUGET_PACKAGES=.nuget/packages`、`TEMP/TMP/APPDATA/LOCALAPPDATA` 都指到仓库内目录；否则 MSBuild 会因系统临时目录不可写报 `MSB1025`。
 - 离线构建：NuGet 包已还原在 `.nuget/packages`（`--no-restore` 即可编译）。**禁止新增 NuGet 包**，会破坏离线还原；确需新依赖先与维护者确认。
 - 第三方二进制（libmpv / yt-dlp / ffmpeg）在 `tools/`，不进 Git：`tools/ffmpeg/ffmpeg.exe` 是否存在决定大量媒体测试是否真跑（缺失时用例直接 `return`，xUnit 仍记 Passed）。CI 使用 `scripts/fetch-tools.ps1 -WithFfmpeg`。
 - 测试基线（PR1 交付时，Release）：5 套共 **3324 通过 / 0 失败** —— Danmaku 125、Platforms 889、Media 290、Data 38、Desktop 1982（Desktop 约 1.5 min）。

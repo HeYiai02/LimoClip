@@ -4,8 +4,9 @@
 
 ## 一句话现状
 
-- 仓库 `E:\code\liveSurveilance`，分支 `main`，HEAD `8788aaf`（v0.7.9）。
-- 深度 Code Review 清单的 **PR1（8 项 P0）已全部修完**：16 个文件修改 + 2 个新增文件，**改动尚未提交**（约 1440 insertions / 112 deletions），21 个新增回归单测全部"先红后绿"，Release 全量测试 **3324 / 3324 通过**。
+- 仓库 `E:\code\liveSurveilance`，分支 `feat/pr1-p0-fixes`，HEAD `357313d`（基于 main `8788aaf`），**尚未 push**。
+- 深度 Code Review 清单的 **PR1（8 项 P0）已全部修完并提交**（22 文件，1440 insertions / 112 deletions），21 个新增回归单测全部"先红后绿"，Release 全量测试 **3324 / 3324 通过**。
+- 交接材料（`AGENTS.md`、`HANDOFF.md`、`scripts/dev-dotnet.ps1`、清单原文）也在同一提交中。当前工作区只有 `scripts/dev-dotnet.ps1` 的 SDK 查找顺序调整（见下方「Antigravity IDE 环境」）。
 - 下一步：按 `docs/LimoClip 深度 Code Review 修复与回归测试清单.md` 做 **PR2（12 项 P1）→ PR3（9 项 P1/P2）**。
 
 ## 先用 3 条命令确认现状
@@ -87,6 +88,18 @@ git diff --ignore-cr-at-eol --stat
 - 布局类用例要清空测试房间 `RawUrl`：否则每个播放器起播会等约 5s 探测超时，4 路白耗 20s。
 - 时序测试用 `TaskCompletionSource` 卡在中间步骤 + `WaitUntilAsync` 轮询；红灯校验可靠的姿势是 `git stash push -- <源码文件>` 后重跑，再 `git stash pop`（PR1 八项都这样验证过）。
 - 工作区有 2 条历史遗留 stash（`program-cs-eol-revert`、`danmaku-diagnostics-temp`），与本次改动无关，不要动。
+
+## Antigravity IDE 环境（2026-12-02 排查结论，重要）
+
+- 现象：在 Antigravity IDE 里执行 `scripts/dev-dotnet.ps1`（或直接跑 `.dotnet\dotnet.exe`）必然失败：
+  `Failed to load the dll from [E:\code\liveSurveilance\.dotnet\shared\Microsoft.NETCore.App\8.0.34\coreclr.dll], HRESULT: 0x8007045A`；
+  连带 `dotnet build` / `dotnet test` 全部不可用。而同一台机、同一套 SDK 在普通终端（VS Code 终端、DSH、cmd）里完全正常，全量 3324 测试可过。
+- 排查结论：与终端沙箱开关无关（项目权限设为 Turbo、`enableTerminalSandbox=false` 后仍复现）。Antigravity 的命令执行环境里，**从 E: 盘加载 `coreclr.dll` 会失败**；把同一套便携 SDK 原样复制到 C 盘（`%LOCALAPPDATA%\LimoClip\dotnet`）后，`dotnet.exe --version` 立即正常（8.0.428），沙箱也无需再关。
+- 已做的调整：
+  - 便携 SDK 副本投放到 C 盘：`%LOCALAPPDATA%\LimoClip\dotnet`（由 `E:\code\liveSurveilance\.dotnet` 原样复制，约 726 MB，机器级、不进 Git）；
+  - `scripts/dev-dotnet.ps1` 的 SDK 查找顺序改为：`LIMOCLIP_DOTNET` 覆盖 > C 盘副本 > 仓库内 `.dotnet` > PATH 上的全局 dotnet，因此普通终端与 Antigravity 共用同一入口，无需额外参数；
+  - 验证方式：把仓库 `.dotnet\dotnet.exe` 临时改名后脚本仍能 `--version` / `build`（证明走的是 C 盘副本），`build LiveMonitor.sln -c Release --no-restore` → 0 错误、约 13s。
+- 接手注意：如果换机器/换盘符后再次出现 `0x8007045A`，先把 `.dotnet` 复制到该盘之外可执行的位置（如 `%LOCALAPPDATA%`），再跑 `scripts/dev-dotnet.ps1 --version` 确认。不要在 Antigravity 里改安全环境变量或用编码命令绕过限制（官方与用户均明确禁止）。
 
 ## PR2 路线图（12 项 P1，标题摘自清单）
 
