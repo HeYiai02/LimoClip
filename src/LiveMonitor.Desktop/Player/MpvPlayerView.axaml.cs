@@ -33,7 +33,7 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
     private readonly DispatcherTimer _seekPollTimer;
     private readonly DispatcherTimer _seekCommitTimer;
     private MpvContext? _context;
-    private TaskCompletionSource<bool>? _loadTcs;
+    private readonly PlayerLoadCycle _loads = new();
     private DispatcherTimer? _healthTimer;
     private Task? _disposeTask;
     private string? _audioMeterPath;
@@ -200,8 +200,8 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
         QualityLabel = PlayerQualityText.Format(_qualityDisplayName, 0);
         SetState(PlayerState.Loading, RoomStatusText.OpeningChannel);
 
-        var loadTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _loadTcs = loadTcs;
+        // 新一次起播立即顶掉上一次挂起的加载：旧加载的 20 秒超时不得把新一路改写成失败态。
+        var load = _loads.Begin(RoomStatusText.StartTimeout);
 
         try
         {
@@ -222,26 +222,28 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(StartPlaybackTimeout);
             using var registration = timeout.Token.Register(
-                () => loadTcs.TrySetException(new TimeoutException(RoomStatusText.StartTimeout)));
+                () => load.TryFail(new TimeoutException(load.TimeoutMessage)));
 
-            await loadTcs.Task.ConfigureAwait(true);
+            await load.Task.ConfigureAwait(true);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             SetState(PlayerState.Offline, RoomStatusText.Canceled);
             throw;
         }
-        catch (Exception ex)
+        catch (OperationCanceledException)
         {
-            SetState(PlayerState.Failed, Trim(ex.Message, 160));
+            // 已被下一次起播取代：旧加载只结束自己，不再触碰播放器状态。
             throw;
         }
-        finally
+        catch (Exception ex)
         {
-            if (ReferenceEquals(_loadTcs, loadTcs))
+            if (load.IsCurrent)
             {
-                _loadTcs = null;
+                SetState(PlayerState.Failed, Trim(ex.Message, 160));
             }
+
+            throw;
         }
     }
 
@@ -252,7 +254,7 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
     {
         ThrowIfDisposed();
         _userStopped = true;
-        _loadTcs?.TrySetCanceled();
+        _loads.CancelPending();
         _healthTimer?.Stop();
 
         var context = _context;
@@ -509,7 +511,7 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
         }
 
         _userStopped = true;
-        _loadTcs?.TrySetCanceled();
+        _loads.CancelPending();
         _healthTimer?.Stop();
         _audioMeterTimer.Stop();
         _seekPollTimer.Stop();
@@ -605,8 +607,7 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
             _meterAttached = false;
             // 文件交给接管方继续用，旧播放器 Dispose 时不要把文件删掉。
             _audioMeterPath = null;
-            _loadTcs?.TrySetCanceled();
-            _loadTcs = null;
+            _loads.CancelPending();
             Video.MpvContext = null;
             return context;
         }
@@ -1022,7 +1023,7 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
 
             SetState(PlayerState.Playing, null);
             StartHealthTimer();
-            _loadTcs?.TrySetResult(true);
+            _loads.Pending?.TryComplete();
         });
     }
 
@@ -1052,7 +1053,7 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
 
                 var message = RoomStatusText.StreamStartFailed(error);
                 SetState(PlayerState.Failed, message);
-                _loadTcs?.TrySetException(new InvalidOperationException(message));
+                _loads.Pending?.TryFail(new InvalidOperationException(message));
                 ReconnectRequested?.Invoke(this, EventArgs.Empty);
                 return;
             }
@@ -1062,7 +1063,7 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
                 // 直播流被 CDN/网络中断时 mpv 表现为 EOF；这并不代表主播下播，
                 // 用「重连中」状态提示用户，同时交给上层退避重连。
                 SetState(PlayerState.Reconnecting, RoomStatusText.AutoReconnectDetail);
-                _loadTcs?.TrySetException(new EndOfStreamException(RoomStatusText.StreamInterrupted));
+                _loads.Pending?.TryFail(new EndOfStreamException(RoomStatusText.StreamInterrupted));
                 ReconnectRequested?.Invoke(this, EventArgs.Empty);
             }
         });

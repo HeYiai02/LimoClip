@@ -24,10 +24,11 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
     private readonly SemaphoreSlim _sendLock = new(1, 1);
 
     private TcpClient? _tcpClient;
-    private NetworkStream? _stream;
+    private Stream? _stream;
     private Task? _receiveLoop;
     private Task? _heartbeatLoop;
     private int _state;
+    private int _disconnectedRaised;
     private volatile bool _disconnectRequested;
     private bool _disposed;
 
@@ -64,6 +65,12 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
     /// </summary>
     internal CancellationToken ConnectionLifetimeToken => _cts.Token;
 
+    /// <summary>
+    /// 测试接缝：非空时 <see cref="ConnectAsync"/> 跳过真实 TCP 连接，直接用该双工流完成握手并启动后台循环，
+    /// 以便在不联网的情况下验证调用方连接令牌生命周期与后台循环的绑定关系。
+    /// </summary>
+    internal Stream? ConnectionStreamOverride { get; set; }
+
     public event Action<DanmakuMessage>? MessageReceived;
 
     public event Action<Exception?>? Disconnected;
@@ -78,18 +85,28 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
 
         try
         {
-            var tcpClient = new TcpClient();
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(ConnectTimeout);
-            await tcpClient.ConnectAsync(DanmakuHost, DanmakuPort, timeoutCts.Token);
-            _tcpClient = tcpClient;
-            _stream = tcpClient.GetStream();
+            if (ConnectionStreamOverride is { } streamOverride)
+            {
+                _stream = streamOverride;
+            }
+            else
+            {
+                var tcpClient = new TcpClient();
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(ConnectTimeout);
+                await tcpClient.ConnectAsync(DanmakuHost, DanmakuPort, timeoutCts.Token);
+                _tcpClient = tcpClient;
+                _stream = tcpClient.GetStream();
+            }
 
             await SendAsync($"type@=loginreq/roomid@={DouyuStt.Escape(_roomId)}/\0", cancellationToken);
 
-            var linked = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken);
-            _receiveLoop = RunReceiveLoopAsync(linked.Token);
-            _heartbeatLoop = RunHeartbeatLoopAsync(linked.Token);
+            // 后台循环只挂客户端生命周期令牌：调用方的连接令牌只约束连接/握手，
+            // 若把它链接进循环令牌，调用方超时或取消会在无感知的情况下杀死收包与心跳循环，且永久不再重连。
+            Interlocked.Exchange(ref _disconnectedRaised, 0);
+            var lifetime = _cts.Token;
+            _receiveLoop = RunReceiveLoopAsync(lifetime);
+            _heartbeatLoop = RunHeartbeatLoopAsync(lifetime);
         }
         catch (Exception)
         {
@@ -167,6 +184,7 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
     /// </summary>
     internal async Task RunReceiveLoopAsync(Stream? stream, CancellationToken ct)
     {
+        Exception? failure = null;
         try
         {
             stream ??= _stream ?? throw new InvalidOperationException("斗鱼弹幕连接未建立。");
@@ -178,6 +196,9 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
                 var read = await ReadExactAsync(stream, header, ct);
                 if (!read)
                 {
+                    // 服务端正常关闭连接（EOF）同样意味着弹幕流已不可用：必须通知上层退避重连，
+                    // 否则 DanmakuManager 永远收不到 Disconnected，表现为弹幕静默断流。
+                    failure = new EndOfStreamException("斗鱼弹幕服务端关闭了连接。");
                     break;
                 }
 
@@ -267,9 +288,13 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
         }
         catch (Exception ex)
         {
-            if (!_disconnectRequested)
+            failure = ex;
+        }
+        finally
+        {
+            if (failure is not null)
             {
-                RaiseDisconnected(ex);
+                NotifyDisconnected(failure);
             }
         }
     }
@@ -298,10 +323,9 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
         }
         catch (Exception ex)
         {
-            if (!_disconnectRequested)
-            {
-                RaiseDisconnected(ex);
-            }
+            // 心跳发送失败说明连接已不可用：主动触发一次断线通知（与收包循环共享单次触发保护），
+            // 让上层 DanmakuManager 进入退避重连，而不是静默退出后永不重连。
+            NotifyDisconnected(ex);
         }
     }
 
@@ -318,7 +342,25 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
         MessageReceived?.Invoke(message);
     }
 
-    private void RaiseDisconnected(Exception? error) => Disconnected?.Invoke(error);
+    /// <summary>
+    /// 断线通知只触发一次：收包与心跳循环可能同时因同一故障退出；主动断开/释放不应触发。
+    /// </summary>
+    private void NotifyDisconnected(Exception? failure)
+    {
+        if (Interlocked.Exchange(ref _disconnectedRaised, 1) != 0)
+        {
+            return;
+        }
+
+        if (_disconnectRequested)
+        {
+            return;
+        }
+
+        // 关闭 Socket 唤醒另一条可能仍阻塞在读取/写入上的循环，避免残留任务悬挂。
+        TryCloseSocket();
+        Disconnected?.Invoke(failure);
+    }
 
     private Task SendAsync(string payload, CancellationToken ct) => SendAsync(_stream, payload, ct);
 

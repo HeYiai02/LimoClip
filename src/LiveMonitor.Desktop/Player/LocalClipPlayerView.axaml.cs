@@ -49,7 +49,7 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
     private readonly object _gate = new();
     private readonly DispatcherTimer _positionTimer;
     private MpvContext? _context;
-    private TaskCompletionSource<bool>? _loadTcs;
+    private readonly PlayerLoadCycle _loads = new();
     private Task? _disposeTask;
     private int _disposed;
     private string? _filePath;
@@ -172,10 +172,13 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
             return;
         }
 
+        // 新一次加载立即顶掉上一次挂起的加载：旧加载迟到的超时/取消不得改写新一次加载的状态。
+        var load = _loads.Begin("本地视频加载超时");
+
         // 普通离线文件：退出 live 模式的 seek 上界限制。
         _isLive = false;
         _liveSafeDuration = TimeSpan.Zero;
-        await LoadAsyncCore(filePath, ct).ConfigureAwait(true);
+        await LoadAsyncCore(filePath, load, ct).ConfigureAwait(true);
     }
 
     /// <summary>
@@ -192,6 +195,9 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
             await Dispatcher.UIThread.InvokeAsync(() => LoadLiveRecordingAsync(filePath, safeDuration, ct));
             return;
         }
+
+        // 新一次加载立即顶掉上一次挂起的加载：旧加载迟到的超时/取消不得改写新一次加载的状态。
+        var load = _loads.Begin("本地视频加载超时");
 
         _isLive = true;
         _liveSafeDuration = safeDuration < TimeSpan.Zero ? TimeSpan.Zero : safeDuration;
@@ -215,12 +221,17 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
                 }
             }
 
-            await LoadAsyncCore(filePath, ct).ConfigureAwait(true);
+            await LoadAsyncCore(filePath, load, ct).ConfigureAwait(true);
         }
         catch
         {
-            _isLive = false;
-            _liveSafeDuration = TimeSpan.Zero;
+            // 只有本次加载仍是最新一次时才回滚 live 语义；已被新一次加载取代时保留新加载的设置。
+            if (load.IsCurrent)
+            {
+                _isLive = false;
+                _liveSafeDuration = TimeSpan.Zero;
+            }
+
             throw;
         }
     }
@@ -255,8 +266,8 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         var wasPlaying = previousState == ClipPlayerState.Playing;
         var target = ClampPosition(position);
 
-        var loadTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _loadTcs = loadTcs;
+        // 新一次重载立即顶掉上一次挂起的重载：旧重载的超时不得把正在同步的播放器改写成失败态。
+        var load = _loads.Begin("边录边剪同步重载超时");
         try
         {
             var context = EnsureContext();
@@ -266,9 +277,9 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(LoadTimeout);
             using var registration = timeout.Token.Register(
-                () => loadTcs.TrySetException(new TimeoutException("边录边剪同步重载超时")));
+                () => load.TryFail(new TimeoutException(load.TimeoutMessage)));
 
-            await loadTcs.Task.ConfigureAwait(true);
+            await load.Task.ConfigureAwait(true);
             if (Volatile.Read(ref _disposed) != 0)
             {
                 return;
@@ -309,28 +320,35 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         {
             throw;
         }
+        catch (OperationCanceledException)
+        {
+            // 已被下一次重载取代：旧重载只结束自己，不再触碰播放器状态。
+            throw;
+        }
         catch (Exception ex)
         {
-            SetState(ClipPlayerState.Failed, ex.Message);
-            PlaybackFailed?.Invoke(ex.Message);
-        }
-        finally
-        {
-            if (ReferenceEquals(_loadTcs, loadTcs))
+            if (load.IsCurrent)
             {
-                _loadTcs = null;
+                SetState(ClipPlayerState.Failed, ex.Message);
+                PlaybackFailed?.Invoke(ex.Message);
             }
         }
     }
 
-    private async Task LoadAsyncCore(string filePath, CancellationToken ct)
+    private async Task LoadAsyncCore(string filePath, PlayerLoad load, CancellationToken ct)
     {
         if (!File.Exists(filePath))
         {
-            var missing = ClipPlaybackStateLogic.BuildMissingFileMessage(filePath);
-            SetState(ClipPlayerState.Failed, missing);
-            PlaybackFailed?.Invoke(missing);
-            throw new FileNotFoundException(missing, filePath);
+            if (load.IsCurrent)
+            {
+                var missing = ClipPlaybackStateLogic.BuildMissingFileMessage(filePath);
+                SetState(ClipPlayerState.Failed, missing);
+                PlaybackFailed?.Invoke(missing);
+                throw new FileNotFoundException(missing, filePath);
+            }
+
+            // 已被新一次加载取代：旧请求只结束自己，不再改写播放器状态。
+            throw new OperationCanceledException();
         }
 
         _filePath = filePath;
@@ -339,9 +357,6 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         _paused = true;
         _completionRaised = false;
         SetState(ClipPlayerState.Loading, ClipPlaybackStateLogic.LoadingDetail);
-
-        var loadTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _loadTcs = loadTcs;
 
         try
         {
@@ -360,9 +375,9 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(LoadTimeout);
             using var registration = timeout.Token.Register(
-                () => loadTcs.TrySetException(new TimeoutException("本地视频加载超时")));
+                () => load.TryFail(new TimeoutException(load.TimeoutMessage)));
 
-            await loadTcs.Task.ConfigureAwait(true);
+            await load.Task.ConfigureAwait(true);
 
             ApplySpeed();
             _duration = ReadDuration();
@@ -378,18 +393,20 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
             SetState(ClipPlayerState.Empty, ClipPlaybackStateLogic.CancelledDetail);
             throw;
         }
-        catch (Exception ex)
+        catch (OperationCanceledException)
         {
-            SetState(ClipPlayerState.Failed, ex.Message);
-            PlaybackFailed?.Invoke(ex.Message);
+            // 已被下一次加载取代：旧加载只结束自己，不再触碰播放器状态。
             throw;
         }
-        finally
+        catch (Exception ex)
         {
-            if (ReferenceEquals(_loadTcs, loadTcs))
+            if (load.IsCurrent)
             {
-                _loadTcs = null;
+                SetState(ClipPlayerState.Failed, ex.Message);
+                PlaybackFailed?.Invoke(ex.Message);
             }
+
+            throw;
         }
     }
 
@@ -733,8 +750,11 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
                 return;
             }
 
-            _duration = ReadDuration();
-            _loadTcs?.TrySetResult(true);
+            var duration = ReadDuration();
+            if (_loads.Pending is { } load && load.TryComplete())
+            {
+                _duration = duration;
+            }
         });
     }
 
@@ -766,7 +786,7 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
             var action = ClipPlaybackStateLogic.ClassifyEnd(reason, IsLoaded, isLoading);
             if (action == ClipEndAction.FailWhileLoading)
             {
-                _loadTcs?.TrySetException(
+                _loads.Pending?.TryFail(
                     new InvalidOperationException(ClipPlaybackStateLogic.BuildPlaybackFailedMessage(error)));
                 return;
             }
@@ -855,7 +875,7 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         }
 
         _positionTimer.Stop();
-        _loadTcs?.TrySetCanceled();
+        _loads.CancelPending();
         DanmakuLayer.Clear();
 
         var context = Interlocked.Exchange(ref _context, null);

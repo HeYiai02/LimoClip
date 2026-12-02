@@ -29,6 +29,9 @@ internal sealed class LiveSessionCoordinator : IDisposable
     private bool _isSyncing;
     private bool _disposed;
 
+    /// <summary>当前「录制中」会话的取消源：打开新会话时重建，退出 live / 会话结束 / 释放时取消。</summary>
+    private CancellationTokenSource? _sessionCts;
+
     public LiveSessionCoordinator(
         LiveClipSession session,
         ILiveRecordingMonitor recordings,
@@ -64,7 +67,13 @@ internal sealed class LiveSessionCoordinator : IDisposable
     }
 
     /// <summary>停止自动同步；退出 live 模式、录制结束与释放时调用。</summary>
-    public void StopAutoSync() => _timer.Stop();
+    public void StopAutoSync()
+    {
+        _timer.Stop();
+        // 退出 live 模式时同时取消在途同步：慢速刷新（高能/波形）可能在切离线之后才返回，
+        // 不取消就会把旧会话的进度与波形写回已经切换完成的成片状态。
+        CancelSession();
+    }
 
     /// <summary>
     /// 打开「录制中」的场次：分段拒绝、分片存在性、分片探测（失败按实时进度兜底）、
@@ -84,6 +93,8 @@ internal sealed class LiveSessionCoordinator : IDisposable
             return;
         }
 
+        // 新会话使用独立的取消源：上一场次尚未结束的同步会被立即取消，避免它把旧进度写进新会话。
+        RecreateSessionCancellation();
         var handle = host.BeginLoad();
         host.SetBusy(true);
         host.SetStatus(ClipStudioStatusText.LiveOpening);
@@ -248,8 +259,12 @@ internal sealed class LiveSessionCoordinator : IDisposable
         SetSyncing(true);
         try
         {
-            await SyncCoreAsync(includeAudioPeaks: true, requestPlayerReload: true, CancellationToken.None)
+            await SyncCoreAsync(includeAudioPeaks: true, requestPlayerReload: true, GetSessionToken())
                 .ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            // 会话结束/切离线/释放时取消在途同步：静默放弃，不覆盖退出后的状态。
         }
         catch (Exception ex)
         {
@@ -272,8 +287,12 @@ internal sealed class LiveSessionCoordinator : IDisposable
         SetSyncing(true);
         try
         {
-            await SyncCoreAsync(includeAudioPeaks: false, requestPlayerReload: false, CancellationToken.None)
+            await SyncCoreAsync(includeAudioPeaks: false, requestPlayerReload: false, GetSessionToken())
                 .ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            // 会话结束/切离线/释放时取消在途同步：静默放弃，不覆盖退出后的状态。
         }
         catch (Exception ex)
         {
@@ -376,10 +395,17 @@ internal sealed class LiveSessionCoordinator : IDisposable
         {
             if (entered)
             {
-                _waveformGate.Release();
+                try
+                {
+                    _waveformGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // 释放竞态：Dispose 先销毁了信号量，而提取任务还在收尾；按已释放处理，不再抛出。
+                }
             }
 
-            if (!ct.IsCancellationRequested)
+            if (!ct.IsCancellationRequested && !_disposed)
             {
                 _host.SetWaveformLoading(false);
             }
@@ -394,6 +420,7 @@ internal sealed class LiveSessionCoordinator : IDisposable
         }
 
         _disposed = true;
+        CancelSession();
         try
         {
             _timer.Stop();
@@ -413,7 +440,10 @@ internal sealed class LiveSessionCoordinator : IDisposable
             return;
         }
 
-        if (!_recordings.TryGetLiveRecording(_session.Info!.SessionId, out var latest))
+        // 会话可能在任一 await 期间结束（录制结束切离线）或切到下一场：记下当前场次标识，
+        // 每次恢复执行时复核，避免慢速在途同步把旧会话的进度/波形写回离线成片状态。
+        var expectedSessionId = _session.Info!.SessionId;
+        if (!_recordings.TryGetLiveRecording(expectedSessionId, out var latest))
         {
             // 同步时发现录制已结束：直接切离线模式。
             await _host.HandleRecordingCompletedAsync().ConfigureAwait(true);
@@ -428,15 +458,32 @@ internal sealed class LiveSessionCoordinator : IDisposable
             return;
         }
 
+        if (!IsSessionCurrent(ct, expectedSessionId))
+        {
+            return;
+        }
+
         _host.ApplyProgress(latest);
         await RefreshDanmakuAsync(ct).ConfigureAwait(true);
+        if (!IsSessionCurrent(ct, expectedSessionId))
+        {
+            return;
+        }
 
         // 高能没有增量查询接口：每次全量拉最近 500 条重建，避免重复标记。
         await _host.ReloadHighlightsAsync(_host.LiveRecordedDuration, ct).ConfigureAwait(true);
+        if (!IsSessionCurrent(ct, expectedSessionId))
+        {
+            return;
+        }
 
         if (includeAudioPeaks)
         {
             await ExtractWaveformAsync(ct).ConfigureAwait(true);
+            if (!IsSessionCurrent(ct, expectedSessionId))
+            {
+                return;
+            }
         }
 
         _host.ApplyWaveform();
@@ -446,8 +493,44 @@ internal sealed class LiveSessionCoordinator : IDisposable
             _host.RequestPlayerReload();
         }
 
+        if (!IsSessionCurrent(ct, expectedSessionId))
+        {
+            return;
+        }
+
         _host.SetStatus(ClipStudioStatusText.LiveSyncSucceeded(_host.LiveRecordedDuration, _host.SafeClipDuration));
     }
+
+    /// <summary>会话结束/被新会话取代/释放后，在途同步必须立即放弃后续写入。</summary>
+    private bool IsSessionCurrent(CancellationToken ct, Guid expectedSessionId) =>
+        !ct.IsCancellationRequested &&
+        !_disposed &&
+        _session.IsActive &&
+        _session.Info?.SessionId == expectedSessionId;
+
+    /// <summary>当前会话级令牌：会话结束/切离线/释放后取消，让在途同步尽快返回。</summary>
+    private CancellationToken GetSessionToken()
+    {
+        try
+        {
+            return _sessionCts?.Token ?? CancellationToken.None;
+        }
+        catch (ObjectDisposedException)
+        {
+            return new CancellationToken(canceled: true);
+        }
+    }
+
+    /// <summary>打开新会话时重建取消源：上一场次的在途同步会被取消。</summary>
+    private void RecreateSessionCancellation()
+    {
+        // 旧源只取消不释放：在途任务可能仍持有它的令牌（Register/WaitAsync），
+        // 立刻 Dispose 会让这些等待抛 ObjectDisposedException；无定时器的 CTS 可被 GC 回收。
+        Interlocked.Exchange(ref _sessionCts, new CancellationTokenSource())?.Cancel();
+    }
+
+    /// <summary>取消当前会话的在途同步；旧源同样只取消不释放，理由见 <see cref="RecreateSessionCancellation"/>。</summary>
+    private void CancelSession() => Interlocked.Exchange(ref _sessionCts, null)?.Cancel();
 
     private void SetSyncing(bool syncing)
     {

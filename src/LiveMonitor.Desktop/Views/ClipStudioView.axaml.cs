@@ -108,6 +108,10 @@ public partial class ClipStudioView : Avalonia.Controls.UserControl
             Player.SetDanmakuEnabled(_viewModel?.DanmakuPlaybackEnabled ?? true);
             Player.SetSpeed(_viewModel?.Speed ?? 1.0);
         }
+        catch (OperationCanceledException)
+        {
+            // 被下一次加载/重载取代的旧请求：静默忽略，错误态由最新一次请求决定。
+        }
         catch (Exception ex)
         {
             _viewModel?.OnPlayerFailed(ex.Message);
@@ -129,6 +133,10 @@ public partial class ClipStudioView : Avalonia.Controls.UserControl
             Player.SetDanmakuEnabled(viewModel.DanmakuPlaybackEnabled);
             Player.SetSpeed(viewModel.Speed);
         }
+        catch (OperationCanceledException)
+        {
+            // 被下一次加载/重载取代的旧请求：静默忽略，错误态由最新一次请求决定。
+        }
         catch (Exception ex)
         {
             viewModel.OnPlayerFailed(ex.Message);
@@ -147,6 +155,10 @@ public partial class ClipStudioView : Avalonia.Controls.UserControl
         try
         {
             await Player.ReloadAtPositionAsync(viewModel.Position, viewModel.SafeClipDuration);
+        }
+        catch (OperationCanceledException)
+        {
+            // 被下一次加载/重载取代的旧请求：静默忽略，错误态由最新一次请求决定。
         }
         catch (Exception ex)
         {

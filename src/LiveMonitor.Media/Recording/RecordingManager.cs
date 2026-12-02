@@ -806,6 +806,85 @@ public sealed class RecordingManager
         NotifyStatus($"录制中断，准备续录：{FormatRoom(room)}");
     }
 
+    /// <summary>
+    /// 执行到点的断流续录：真正起流前复核自动录制偏好、手动停录抑制与续录队列状态。
+    /// <para>
+    /// 续录巡检在锁外读取直播间与开播状态期间，用户可能已关闭自动录制或手动停录。
+    /// 此时不能在这些旧状态上直接调用 <see cref="StartAsync"/>：它会无条件清掉抑制标记，
+    /// 且不校验 <see cref="RecordingTarget.AutoRecordEnabled"/>，会把用户刚停下的录制重新拉起。
+    /// </para>
+    /// </summary>
+    /// <returns>已发起录制返回 true；被跳过（已关闭自动录制/已下播/已被抑制）返回 false。</returns>
+    private async Task<bool> TryStartAutoRetryAsync(LiveRoom room, CancellationToken ct)
+    {
+        RecordingTarget? target;
+        try
+        {
+            target = await _targets.GetAsync(room.Id, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _log($"读取录制偏好失败，跳过本轮续录（{FormatRoom(room)}）：{ex.Message}");
+            return false;
+        }
+
+        if (target is not { AutoRecordEnabled: true })
+        {
+            // 用户已关闭自动录制：取消本房间的续录，交回常规开播轮询。
+            lock (_gate)
+            {
+                _retries.Remove(room.Id);
+            }
+
+            _log($"自动录制已关闭，取消断流续录：{FormatRoom(room)}");
+            return false;
+        }
+
+        if (!IsRetryPending(room.Id))
+        {
+            // 续录已在别处取消，或用户已手动停录（抑制标记）：跳过，绝不覆盖抑制状态。
+            return false;
+        }
+
+        var provider = ResolveProvider(room.Platform);
+        var cookie = await ReadCookieAsync(room.Platform, ct).ConfigureAwait(false);
+        var status = await provider.GetRoomStatusAsync(room.RoomId, cookie, ct).ConfigureAwait(false);
+
+        if (!status.IsLive)
+        {
+            // 已下播：结束续录，交回常规开播轮询重新发现开播。
+            lock (_gate)
+            {
+                _retries.Remove(room.Id);
+            }
+
+            _log($"续录前确认主播已下播，取消本次续录：{FormatRoom(room)}");
+            return false;
+        }
+
+        // 查开播状态期间状态可能再次变化（用户关闭自动录制/手动停录）：起流前做最后一次复核。
+        if (!IsRetryPending(room.Id))
+        {
+            return false;
+        }
+
+        await StartCoreAsync(room, provider, cookie, status, ct).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>续录队列中仍有该直播间，且未被手动停录抑制。</summary>
+    private bool IsRetryPending(Guid liveRoomId)
+    {
+        lock (_gate)
+        {
+            return _retries.ContainsKey(liveRoomId) && !_suppressedRooms.Contains(liveRoomId);
+        }
+    }
+
     // ---- 后台循环 ----
 
     private async Task RetryLoopAsync(CancellationToken token)
@@ -885,7 +964,11 @@ public sealed class RecordingManager
 
             try
             {
-                await StartAsync(room, ct).ConfigureAwait(false);
+                if (!await TryStartAutoRetryAsync(room, ct).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
                 lock (_gate)
                 {
                     _retries.Remove(roomId);

@@ -239,6 +239,92 @@ public sealed class LiveSessionCoordinatorTests
         Assert.True(context.Timer.StopCount >= 1);
     }
 
+    [Fact]
+    public async Task SyncManualAsync_WhenSessionCompletesMidSync_AbortsWithoutOverwritingOfflineState()
+    {
+        var openHost = new FakeOpenHost();
+        using var context = new TestContext(openHost);
+
+        // 走一次真实的打开流程，建立会话级取消源（OpenAsync 重建）。
+        await context.Coordinator.OpenAsync(context.Fixture.Session, context.Fixture.Info);
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        context.Host.HighlightsGate = gate;
+        var sync = context.Coordinator.SyncManualAsync();
+        await WaitUntilAsync(() => context.Host.Calls.Contains("highlights"));
+
+        // 模拟录制结束切离线：ExitLiveMode 先停止自动同步（取消会话令牌）再重置 live 会话状态。
+        context.Coordinator.StopAutoSync();
+        context.Fixture.Live.Reset();
+        context.Host.CurrentSession = null;
+        gate.SetResult();
+        await sync;
+
+        // 切离线之后不得再写入波形/时间轴/播放器重载/状态文案，否则会覆盖成片的离线状态。
+        Assert.DoesNotContain("waveform", context.Host.Calls);
+        Assert.DoesNotContain("timeline", context.Host.Calls);
+        Assert.DoesNotContain("reload", context.Host.Calls);
+        Assert.DoesNotContain("status", context.Host.Calls);
+        Assert.Equal(0, context.Host.PlayerReloadRequested);
+        Assert.Null(context.Host.Status);
+        Assert.Single(context.Host.AppliedProgress);
+        Assert.Equal(new[] { true, false }, context.Host.SyncingValues);
+    }
+
+    [Fact]
+    public async Task SyncManualAsync_WhenSessionCancelledMidSync_AbortsWithoutOverwritingState()
+    {
+        var openHost = new FakeOpenHost();
+        using var context = new TestContext(openHost);
+        await context.Coordinator.OpenAsync(context.Fixture.Session, context.Fixture.Info);
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        context.Host.HighlightsGate = gate;
+        var sync = context.Coordinator.SyncManualAsync();
+        await WaitUntilAsync(() => context.Host.Calls.Contains("highlights"));
+
+        // 只取消会话级令牌（live 会话仍处于激活状态）：慢速同步也必须立即放弃后续写入。
+        context.Coordinator.StopAutoSync();
+        gate.SetResult();
+        await sync;
+
+        Assert.DoesNotContain("waveform", context.Host.Calls);
+        Assert.DoesNotContain("timeline", context.Host.Calls);
+        Assert.DoesNotContain("reload", context.Host.Calls);
+        Assert.DoesNotContain("status", context.Host.Calls);
+        Assert.Equal(0, context.Host.PlayerReloadRequested);
+    }
+
+    [Fact]
+    public async Task Dispose_WhileExtractWaveformInFlight_DoesNotThrowObjectDisposedException()
+    {
+        using var context = new TestContext();
+        var extractorGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        context.Extractor.Gate = extractorGate;
+
+        var extraction = context.Coordinator.ExtractWaveformAsync(CancellationToken.None);
+        await WaitUntilAsync(() => context.Extractor.Calls.Count == 1);
+
+        // 释放会销毁波形串行信号量：在途提取收尾时的 Release 不能把 ObjectDisposedException 抛给调用方。
+        context.Coordinator.Dispose();
+        extractorGate.SetResult();
+        await extraction;
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMilliseconds = 5000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMilliseconds);
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                throw new TimeoutException("等待条件超时。");
+            }
+
+            await Task.Delay(10).ConfigureAwait(true);
+        }
+    }
+
     private static RecordedDanmakuItem Danmaku(long offsetMs) =>
         new(offsetMs, "测试用户", "测试弹幕", IsSticker: false, IsGift: false);
 
@@ -274,7 +360,7 @@ public sealed class LiveSessionCoordinatorTests
 
     private sealed class TestContext : IDisposable
     {
-        public TestContext()
+        public TestContext(ILiveSessionOpenHost? openHost = null)
         {
             Fixture = CreateFixture();
             Host.CurrentSession = Fixture.Session;
@@ -288,7 +374,8 @@ public sealed class LiveSessionCoordinatorTests
                 Extractor,
                 Reader,
                 Timer,
-                Host);
+                Host,
+                openHost);
         }
 
         public LiveFixture Fixture { get; }
@@ -477,7 +564,9 @@ public sealed class LiveSessionCoordinatorTests
     {
         public List<(TimeSpan From, TimeSpan To)> Calls { get; } = new();
 
-        public Task<float[]> ExtractPeaksAsync(
+        public TaskCompletionSource? Gate { get; set; }
+
+        public async Task<float[]> ExtractPeaksAsync(
             string videoPath,
             TimeSpan fromTime,
             TimeSpan toTime,
@@ -485,9 +574,60 @@ public sealed class LiveSessionCoordinatorTests
             CancellationToken ct = default)
         {
             Calls.Add((fromTime, toTime));
+            if (Gate is { } gate)
+            {
+                await gate.Task.ConfigureAwait(false);
+            }
+
             var count = Math.Max(0, (int)Math.Ceiling((toTime - fromTime).TotalSeconds * peaksPerSecond));
-            return Task.FromResult(new float[count]);
+            return new float[count];
         }
+    }
+
+    /// <summary>最小打开宿主：用于走一次真实的 OpenAsync 打开流程（建立会话级取消源）。</summary>
+    private sealed class FakeOpenHost : ILiveSessionOpenHost
+    {
+        private int _version;
+        private CancellationTokenSource _cts = new();
+
+        public List<string> Calls { get; } = new();
+
+        public LiveSessionLoadHandle BeginLoad()
+        {
+            _version++;
+            _cts.Cancel();
+            _cts = new CancellationTokenSource();
+            Calls.Add("begin-load");
+            return new LiveSessionLoadHandle(_version, _cts.Token, _cts.Token);
+        }
+
+        public bool IsLoadCurrent(LiveSessionLoadHandle handle) => handle.Version == _version;
+
+        public void SetBusy(bool busy) => Calls.Add(busy ? "busy" : "idle");
+
+        public void SetStatus(string text) => Calls.Add("status");
+
+        public void PrepareLiveSessionFields(RecordingSession session, string partPath, string? danmakuPath) =>
+            Calls.Add("prepare");
+
+        public void SetLiveVideoTitle(string title) => Calls.Add("title");
+
+        public Task<VideoMetadata?> ProbeVideoAsync(string path, CancellationToken ct) =>
+            Task.FromResult<VideoMetadata?>(null);
+
+        public void EnterLiveSession(
+            RecordingSession session,
+            LiveRecordingInfo liveInfo,
+            string partPath,
+            VideoMetadata? metadata) => Calls.Add("enter");
+
+        public Task LoadHighlightsAsync(RecordingSession session, TimeSpan duration, CancellationToken ct)
+        {
+            Calls.Add("highlights");
+            return Task.CompletedTask;
+        }
+
+        public void CompleteLiveOpen(string partPath) => Calls.Add("complete");
     }
 
     private sealed class FakeReader : IIncrementalDanmakuReader

@@ -90,7 +90,9 @@ public sealed class DouyuDanmakuStreamTests
         var sent = stream.SentPayloads();
         Assert.Contains("type@=joingroup/rid@=9999/gid@=-9999/", sent);
         Assert.Contains("type@=mrkl/", sent);
-        Assert.Empty(disconnects);
+        // 帧读完后流即 EOF：服务端关闭连接必须按断线上报，而不是让收包循环静默退出。
+        var disconnect = Assert.Single(disconnects);
+        Assert.IsType<EndOfStreamException>(disconnect);
 
         Assert.Equal(2, messages.Count);
         var chat = messages[0];
@@ -156,6 +158,59 @@ public sealed class DouyuDanmakuStreamTests
 
         var invalid = Assert.IsType<InvalidOperationException>(error);
         Assert.Contains("连接未建立", invalid.Message);
+    }
+
+    [Fact]
+    public async Task RunReceiveLoopAsync_WhenStreamReachesEof_RaisesDisconnectedOnce()
+    {
+        // 服务端不发送任何数据直接关闭（EOF）：必须有断线通知，否则上层永不重连；
+        // 连续两次 EOF 退出也只能通知一次（单次触发门禁）。
+        await using var stream = new DuplexRecordingStream(Array.Empty<byte>());
+        await using var client = new DouyuDanmakuClient("9999");
+        var disconnects = new List<Exception?>();
+        client.Disconnected += error =>
+        {
+            lock (disconnects)
+            {
+                disconnects.Add(error);
+            }
+        };
+
+        await client.RunReceiveLoopAsync(stream, CancellationToken.None).WaitAsync(WaitTimeout);
+        await client.RunReceiveLoopAsync(stream, CancellationToken.None).WaitAsync(WaitTimeout);
+
+        Exception? error;
+        lock (disconnects)
+        {
+            error = Assert.Single(disconnects);
+        }
+
+        var eof = Assert.IsType<EndOfStreamException>(error);
+        Assert.Contains("关闭了连接", eof.Message);
+    }
+
+    [Fact]
+    public async Task ConnectAsync_CallerTokenCanceledAfterConnected_DoesNotKillBackgroundLoops()
+    {
+        await using var client = new DouyuDanmakuClient("9999");
+        var stream = new IdleDuplexStream();
+        client.ConnectionStreamOverride = stream;
+        using var callerCts = new CancellationTokenSource();
+
+        await client.ConnectAsync(callerCts.Token).WaitAsync(WaitTimeout);
+        Assert.True(stream.ReadStarted, "收包循环未启动。");
+        Assert.Contains("type@=loginreq/roomid@=9999/", stream.SentPayloads());
+
+        // 调用方令牌（连接超时/取消）只约束握手，取消后不得杀死客户端生命周期令牌上的后台循环。
+        callerCts.Cancel();
+        await Task.Delay(TimeSpan.FromMilliseconds(100));
+
+        Assert.False(client.ConnectionLifetimeToken.IsCancellationRequested);
+        Assert.Equal(0, stream.CanceledReads);
+
+        await client.DisconnectAsync().WaitAsync(WaitTimeout);
+        Assert.True(client.ConnectionLifetimeToken.IsCancellationRequested);
+        await stream.WaitForReadExitAsync();
     }
 
     [Fact]
@@ -490,5 +545,106 @@ public sealed class DouyuDanmakuStreamTests
         public override void SetLength(long value) => throw new NotSupportedException();
 
         public override void Write(byte[] buffer, int offset, int count) => throw new IOException("模拟写入失败。");
+    }
+
+    /// <summary>可读可写的空闲双工流：读侧永久阻塞直到令牌取消，写侧记录包内容，用于验证 ConnectAsync 的后台循环生命周期。</summary>
+    private sealed class IdleDuplexStream : Stream
+    {
+        private readonly List<byte[]> _writes = new();
+        private readonly TaskCompletionSource _readExited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _readStarted;
+        private int _canceledReads;
+
+        public bool ReadStarted => Volatile.Read(ref _readStarted) == 1;
+
+        public int CanceledReads => Volatile.Read(ref _canceledReads);
+
+        public IReadOnlyList<string> SentPayloads()
+        {
+            byte[][] writes;
+            lock (_writes)
+            {
+                writes = _writes.ToArray();
+            }
+
+            var payloads = new List<string>(writes.Length);
+            foreach (var write in writes)
+            {
+                if (DouyuStt.TryParsePacket(write, write.Length, out _, out var payload))
+                {
+                    payloads.Add(payload.TrimEnd('\0'));
+                }
+            }
+
+            return payloads;
+        }
+
+        public Task WaitForReadExitAsync() => _readExited.Task.WaitAsync(WaitTimeout);
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Exchange(ref _readStarted, 1);
+            try
+            {
+                await Task.Delay(System.Threading.Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+                return 0;
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Increment(ref _canceledReads);
+                _readExited.TrySetResult();
+                throw;
+            }
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => Record(buffer.AsSpan(offset, count));
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Record(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        private void Record(ReadOnlySpan<byte> data)
+        {
+            var copy = data.ToArray();
+            lock (_writes)
+            {
+                _writes.Add(copy);
+            }
+        }
     }
 }

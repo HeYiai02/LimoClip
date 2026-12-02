@@ -166,6 +166,12 @@ internal sealed class RecordingSessionWorker
     private int _danmakuCount;
     private int _finalizeStarted;
 
+    /// <summary>当前已订阅事件的录制器；分段切换/收尾前必须解绑，避免旧录制器的迟到事件污染新分段状态。</summary>
+    private IFullStreamRecorder? _subscribedRecorder;
+    private Action<DateTimeOffset>? _anchorHandler;
+    private Action<TimeSpan, long, double>? _progressHandler;
+    private Action<int, string?>? _exitHandler;
+
     public RecordingSessionWorker(
         LiveRoom room,
         RecordingSession session,
@@ -294,6 +300,7 @@ internal sealed class RecordingSessionWorker
         {
             var recorder = _recorder;
             _recorder = null;
+            UnsubscribeRecorder();
             if (recorder is not null)
             {
                 await recorder.DisposeAsync().ConfigureAwait(false);
@@ -375,6 +382,7 @@ internal sealed class RecordingSessionWorker
 
             var recorder = _recorder;
             _recorder = null;
+            UnsubscribeRecorder();
             if (recorder is not null)
             {
                 try
@@ -547,11 +555,71 @@ internal sealed class RecordingSessionWorker
         await _context.Host.PersistSessionAsync(session, "录制进度落盘").ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 订阅录制器事件：退出回调闭包捕获录制器实例，只有仍属当前订阅的录制器才会更新状态，
+    /// 避免分段已经切换/收尾后旧录制器的迟到退出事件把健康的新分段判定为「已退出」。
+    /// </summary>
     private void SubscribeRecorder(IFullStreamRecorder recorder)
     {
-        recorder.OnFirstFrameAnchored += OnAnchor;
-        recorder.OnProgressUpdated += OnProgress;
-        recorder.OnExited += OnRecorderExited;
+        UnsubscribeRecorder();
+
+        Action<DateTimeOffset> anchor = OnAnchor;
+        Action<TimeSpan, long, double> progress = OnProgress;
+        Action<int, string?> exited = (exitCode, stderrTail) => OnRecorderExited(recorder, exitCode, stderrTail);
+
+        lock (_sync)
+        {
+            _subscribedRecorder = recorder;
+            _anchorHandler = anchor;
+            _progressHandler = progress;
+            _exitHandler = exited;
+            recorder.OnFirstFrameAnchored += anchor;
+            recorder.OnProgressUpdated += progress;
+            recorder.OnExited += exited;
+        }
+    }
+
+    /// <summary>
+    /// 解绑当前录制器事件。录制器在 <see cref="IAsyncDisposable.DisposeAsync"/> 期间可能同步抛出
+    /// 退出事件，必须先解绑再释放，否则会回灌到已经切换过的分段状态里。
+    /// </summary>
+    private void UnsubscribeRecorder()
+    {
+        IFullStreamRecorder? recorder;
+        Action<DateTimeOffset>? anchor;
+        Action<TimeSpan, long, double>? progress;
+        Action<int, string?>? exited;
+        lock (_sync)
+        {
+            recorder = _subscribedRecorder;
+            anchor = _anchorHandler;
+            progress = _progressHandler;
+            exited = _exitHandler;
+            _subscribedRecorder = null;
+            _anchorHandler = null;
+            _progressHandler = null;
+            _exitHandler = null;
+
+            if (recorder is null)
+            {
+                return;
+            }
+
+            if (anchor is not null)
+            {
+                recorder.OnFirstFrameAnchored -= anchor;
+            }
+
+            if (progress is not null)
+            {
+                recorder.OnProgressUpdated -= progress;
+            }
+
+            if (exited is not null)
+            {
+                recorder.OnExited -= exited;
+            }
+        }
     }
 
     private void AttachDanmaku()
@@ -657,10 +725,16 @@ internal sealed class RecordingSessionWorker
         _context.Host.OnProgress(this, BuildProgress());
     }
 
-    private void OnRecorderExited(int exitCode, string? stderrTail)
+    private void OnRecorderExited(IFullStreamRecorder recorder, int exitCode, string? stderrTail)
     {
         lock (_sync)
         {
+            // 只接受当前订阅录制器的退出事件：分段切换/收尾期间旧录制器的迟到事件不得改动状态。
+            if (!ReferenceEquals(_subscribedRecorder, recorder))
+            {
+                return;
+            }
+
             _recorderExited = true;
             _exitCode = exitCode;
             _stderrTail = stderrTail;
@@ -817,6 +891,7 @@ internal sealed class RecordingSessionWorker
 
         if (previous is not null)
         {
+            UnsubscribeRecorder();
             try
             {
                 await previous.DisposeAsync().ConfigureAwait(false);
@@ -884,6 +959,12 @@ internal sealed class RecordingSessionWorker
                 lock (_sync)
                 {
                     _recorder = recorder;
+                    // 新分段已真正起流：清掉上一次退出事件留下的状态。
+                    // 若把重置放在重试循环之外，第 0 次尝试失败时抛出的退出事件会一直保留，
+                    // 让下一轮监控把刚起流成功的新分段误判为「已退出」而立刻销毁重开。
+                    _recorderExited = false;
+                    _exitCode = 0;
+                    _stderrTail = null;
                     _partIndex = partNumber;
                     _partFailures = 0;
                     _lastProgressUtc = _context.Clock();
@@ -900,6 +981,7 @@ internal sealed class RecordingSessionWorker
                 _context.Host.Log($"启动第 {partNumber} 段录制失败（{Session.RoomDisplayName}）：{ex.Message}");
                 if (recorder is not null)
                 {
+                    UnsubscribeRecorder();
                     try
                     {
                         await recorder.DisposeAsync().ConfigureAwait(false);

@@ -1002,6 +1002,317 @@ public sealed class ClipStudioViewModelTests
         }
     }
 
+    /// <summary>
+    /// 剪辑台已打开的场次刷新下拉列表后，选中项恢复不得触发第二次全量加载：
+    /// 否则旧实现会把用户在拖好的选区与已识别的 ASR 结果整体重置。
+    /// </summary>
+    [Fact]
+    public async Task RefreshSessionsAsync_WhenSessionAlreadyOpen_PreservesInOutSelectionAndAsrState()
+    {
+        if (!FfmpegLocator.TryLocate(out var ffmpegPath))
+        {
+            return;
+        }
+
+        var tempDirectory = CreateTempDirectory();
+        try
+        {
+            var videoPath = Path.Combine(tempDirectory, "refresh-session.mp4");
+            GenerateVideo(ffmpegPath, videoPath);
+
+            var session = new RecordingSession
+            {
+                Platform = PlatformType.Bilibili,
+                RoomId = "room-refresh",
+                RoomDisplayName = "刷新房间",
+                StartedAt = DateTime.UtcNow,
+                Status = RecordingStatus.Completed,
+                VideoFilePath = videoPath,
+                DanmakuFilePath = string.Empty
+            };
+
+            var sessions = new FakeRecordingSessionRepository { Recent = new[] { session } };
+            var asr = new FakeAsrProvider
+            {
+                Handler = (_, start, end) => Task.FromResult(new AsrTranscriptResult(
+                    start,
+                    end,
+                    "刷新前文本",
+                    new[] { new AsrTranscriptSegment(TimeSpan.Zero, end - start, "刷新前文本") },
+                    "fake",
+                    DateTimeOffset.UtcNow))
+            };
+
+            var viewModel = CreateViewModel(ffmpegPath, asr: asr, sessions: sessions);
+            try
+            {
+                var loaded = new List<string>();
+                viewModel.LoadVideoRequested += path =>
+                {
+                    lock (loaded)
+                    {
+                        loaded.Add(path);
+                    }
+                };
+
+                await viewModel.InitializeAsync();
+                await viewModel.OpenSessionAsync(session);
+                viewModel.UpdateSelection(TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(1400));
+                await viewModel.Asr.TranscribeSelectionCommand.ExecuteAsync(null);
+
+                Assert.True(viewModel.Asr.HasResult);
+                Assert.Equal("刷新前文本", viewModel.Asr.FullText);
+                var loadedBefore = loaded.Count;
+                Assert.Equal(1, loadedBefore);
+
+                await viewModel.RefreshSessionsAsync();
+
+                // 旧实现：恢复选中项触发后台 OpenSessionAsync → 再次 LoadVideoRequested 且 ASR/选区被重置。
+                var reloaded = await WaitForAsync(() => loaded.Count > loadedBefore, TimeSpan.FromSeconds(3));
+                Assert.False(reloaded, "刷新场次列表不应重新加载已打开的视频。");
+                Assert.Equal(TimeSpan.FromMilliseconds(400), viewModel.InPoint);
+                Assert.Equal(TimeSpan.FromMilliseconds(1400), viewModel.OutPoint);
+                Assert.True(viewModel.Asr.HasResult);
+                Assert.Equal("刷新前文本", viewModel.Asr.FullText);
+                Assert.Single(viewModel.Asr.TranscriptLines);
+                Assert.Equal(session.Id, viewModel.SelectedSession?.Session.Id);
+            }
+            finally
+            {
+                viewModel.Dispose();
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDirectory);
+        }
+    }
+
+    /// <summary>
+    /// 边录边剪结束切离线后，CompleteAsync 内部会刷新场次列表；刷新恢复的选中项
+    /// 不得再次打开同一场次，否则刚恢复的入出点与播放位置会被重置为 [0, duration] / 0。
+    /// </summary>
+    [Fact]
+    public async Task LiveSessionCompleteAsync_AfterRefreshSessions_KeepsRestoredSelectionAndPosition()
+    {
+        if (!FfmpegLocator.TryLocate(out var ffmpegPath))
+        {
+            return;
+        }
+
+        var tempDirectory = CreateTempDirectory();
+        try
+        {
+            var finalVideoPath = Path.Combine(tempDirectory, "final.mp4");
+            GenerateVideo(ffmpegPath, finalVideoPath);
+
+            var partPath = Path.Combine(tempDirectory, "live.part001.mkv");
+            await File.WriteAllBytesAsync(partPath, Array.Empty<byte>());
+
+            var session = CreateLiveSession(partPath, out var liveInfo);
+            var monitor = new FakeLiveRecordingMonitor { Live = liveInfo };
+            var sessions = new FakeRecordingSessionRepository
+            {
+                Session = session,
+                Recent = new[] { session }
+            };
+
+            var viewModel = CreateViewModel(ffmpegPath, live: monitor, sessions: sessions);
+            try
+            {
+                var loaded = new List<string>();
+                viewModel.LoadVideoRequested += path =>
+                {
+                    lock (loaded)
+                    {
+                        loaded.Add(path);
+                    }
+                };
+
+                await viewModel.InitializeAsync();
+                await viewModel.OpenSessionAsync(session);
+                Assert.True(viewModel.IsLiveSession);
+
+                viewModel.UpdateSelection(TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(1400));
+                viewModel.SeekTo(TimeSpan.FromMilliseconds(800));
+
+                // 录制结束：最终文件落盘，仓储可查到同一场次，监控器不再上报 live。
+                session.VideoFilePath = finalVideoPath;
+                session.Status = RecordingStatus.Completed;
+                monitor.Live = null;
+
+                await viewModel.OnLiveSessionCompletedAsync(session);
+
+                Assert.False(viewModel.IsLiveSession);
+                Assert.Equal(finalVideoPath, viewModel.CurrentVideoPath);
+                Assert.Equal(TimeSpan.FromMilliseconds(400), viewModel.InPoint);
+                Assert.Equal(TimeSpan.FromMilliseconds(1400), viewModel.OutPoint);
+                Assert.Equal(TimeSpan.FromMilliseconds(800), viewModel.Position);
+
+                var reloaded = await WaitForAsync(() => loaded.Count > 1, TimeSpan.FromSeconds(3));
+                Assert.False(reloaded, "切换离线后刷新场次列表不应再次加载同一场次。");
+                Assert.Equal(finalVideoPath, viewModel.CurrentVideoPath);
+                Assert.Equal(TimeSpan.FromMilliseconds(400), viewModel.InPoint);
+                Assert.Equal(TimeSpan.FromMilliseconds(1400), viewModel.OutPoint);
+                Assert.Equal(TimeSpan.FromMilliseconds(800), viewModel.Position);
+            }
+            finally
+            {
+                viewModel.Dispose();
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDirectory);
+        }
+    }
+
+    /// <summary>
+    /// 高光加载在途时快速切换场次：旧加载的 continuation 必须中止，不得把旧视频重新交给播放器，
+    /// 也不得把旧场次高能写入已被新场次清空的高光列表。
+    /// </summary>
+    [Fact]
+    public async Task OpenSessionAsync_RapidSwitchDuringHighlightLoad_OnlyLoadsLatestVideo()
+    {
+        if (!FfmpegLocator.TryLocate(out var ffmpegPath))
+        {
+            return;
+        }
+
+        var tempDirectory = CreateTempDirectory();
+        try
+        {
+            var videoA = Path.Combine(tempDirectory, "switch-a.mp4");
+            var videoB = Path.Combine(tempDirectory, "switch-b.mp4");
+            GenerateVideo(ffmpegPath, videoA);
+            GenerateVideo(ffmpegPath, videoB);
+
+            var sessionA = new RecordingSession
+            {
+                Platform = PlatformType.Bilibili,
+                RoomId = "room-a",
+                RoomDisplayName = "场次 A",
+                StartedAt = DateTime.UtcNow,
+                Status = RecordingStatus.Completed,
+                VideoFilePath = videoA,
+                DanmakuFilePath = string.Empty
+            };
+            var sessionB = new RecordingSession
+            {
+                Platform = PlatformType.Bilibili,
+                RoomId = "room-b",
+                RoomDisplayName = "场次 B",
+                StartedAt = DateTime.UtcNow,
+                Status = RecordingStatus.Completed,
+                VideoFilePath = videoB,
+                DanmakuFilePath = string.Empty
+            };
+
+            var highlights = new FakeHighlightEventRepository
+            {
+                Events =
+                {
+                    new HighlightEvent(PlatformType.Bilibili, "room-a", DateTimeOffset.UtcNow, 18.75, 3.5, "弹幕速率突增")
+                    {
+                        RecordingSessionId = sessionA.Id,
+                        RecordingOffsetMs = 300
+                    }
+                }
+            };
+            // 两场次的高光查询都卡在 TCS 上：确保 A 的旧 continuation 在 B 仍在加载时恢复，
+            // 才能真正验证「旧加载不得继续把视频交给播放器 / 追加高光」。
+            var highlightLoadStartedA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseHighlightA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var highlightLoadStartedB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseHighlightB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            highlights.BeforeQuery = async (sessionId, _) =>
+            {
+                if (sessionId == sessionA.Id)
+                {
+                    highlightLoadStartedA.TrySetResult();
+                    await releaseHighlightA.Task.ConfigureAwait(false);
+                }
+                else if (sessionId == sessionB.Id)
+                {
+                    highlightLoadStartedB.TrySetResult();
+                    await releaseHighlightB.Task.ConfigureAwait(false);
+                }
+            };
+
+            var viewModel = CreateViewModel(ffmpegPath, highlights);
+            try
+            {
+                var loaded = new List<string>();
+                viewModel.LoadVideoRequested += path =>
+                {
+                    lock (loaded)
+                    {
+                        loaded.Add(path);
+                    }
+                };
+
+                var openA = viewModel.OpenSessionAsync(sessionA);
+                await highlightLoadStartedA.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                var openB = viewModel.OpenSessionAsync(sessionB);
+                await highlightLoadStartedB.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(videoB, viewModel.CurrentVideoPath);
+                Assert.Empty(viewModel.Highlights);
+
+                // 恢复旧加载：版本已过期，旧 continuation 必须静默中止。
+                releaseHighlightA.TrySetResult();
+                await openA.WaitAsync(TimeSpan.FromSeconds(10));
+                await Task.Delay(300);
+
+                Assert.Equal(videoB, viewModel.CurrentVideoPath);
+                Assert.Empty(viewModel.Highlights);
+                lock (loaded)
+                {
+                    Assert.DoesNotContain(videoA, loaded);
+                }
+
+                releaseHighlightB.TrySetResult();
+                await openB.WaitAsync(TimeSpan.FromSeconds(10));
+                await Task.Delay(300);
+
+                Assert.Equal(videoB, viewModel.CurrentVideoPath);
+                Assert.Equal(Path.GetFileName(videoB), viewModel.VideoTitle);
+                Assert.Empty(viewModel.Highlights);
+                string lastLoaded;
+                lock (loaded)
+                {
+                    lastLoaded = loaded[^1];
+                }
+
+                Assert.Equal(videoB, lastLoaded);
+            }
+            finally
+            {
+                viewModel.Dispose();
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDirectory);
+        }
+    }
+
+    private static async Task<bool> WaitForAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                return false;
+            }
+
+            await Task.Delay(50);
+        }
+
+        return true;
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -1161,6 +1472,9 @@ public sealed class ClipStudioViewModelTests
     {
         public List<HighlightEvent> Events { get; } = new();
 
+        /// <summary>查询前的可注入钩子：用于把某场次的高光查询卡在途，模拟「加载中切换场次」。</summary>
+        public Func<Guid, CancellationToken, Task>? BeforeQuery { get; set; }
+
         public Task AddAsync(HighlightEvent highlightEvent, CancellationToken ct = default)
         {
             Events.Add(highlightEvent);
@@ -1170,17 +1484,22 @@ public sealed class ClipStudioViewModelTests
         public Task<IReadOnlyList<HighlightEvent>> GetRecentAsync(int limit = 200, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<HighlightEvent>>(Events.Take(limit).ToArray());
 
-        public Task<IReadOnlyList<HighlightEvent>> GetByRecordingSessionAsync(
+        public async Task<IReadOnlyList<HighlightEvent>> GetByRecordingSessionAsync(
             Guid sessionId,
             int limit = 500,
             CancellationToken ct = default)
         {
+            if (BeforeQuery is not null)
+            {
+                await BeforeQuery(sessionId, ct).ConfigureAwait(false);
+            }
+
             var result = Events
                 .Where(item => item.RecordingSessionId == sessionId)
                 .OrderBy(item => item.RecordingOffsetMs ?? 0)
                 .Take(limit)
                 .ToArray();
-            return Task.FromResult<IReadOnlyList<HighlightEvent>>(result);
+            return result;
         }
 
         public Task ClearAsync(CancellationToken ct = default)

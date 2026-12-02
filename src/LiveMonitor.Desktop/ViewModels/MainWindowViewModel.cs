@@ -32,6 +32,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     private readonly WorkspaceDockBuilder _dockBuilder = new();
     private readonly DockSerializer _serializer = new();
 
+    /// <summary>主副屏布局最外层水平 Dock 的 Id，用来区分「网格 → 主副屏」这类 PaneId 相同的拓扑变化。</summary>
+    private const string HeroDockId = "workspace-hero";
+
     /// <summary>恢复比例后触发，让视图把模型 Proportion 重新同步到可见的 ContentPresenter。</summary>
     public event EventHandler? ProportionsRestored;
 
@@ -2062,10 +2065,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         var previousTiles = WorkspaceDockBuilder.EnumerateTiles(previousLayout)
             .Where(tile => tile.HasRoom)
             .ToList();
-        var previousByRoom = previousTiles
-            .GroupBy(tile => tile.LiveRoomId)
-            .ToDictionary(group => group.Key, group => group.First());
-        var previousRoomIds = previousByRoom.Keys.ToList();
+        var previousRoomIds = previousTiles
+            .Select(tile => tile.LiveRoomId)
+            .Distinct()
+            .ToList();
 
         IRootDock? layout = null;
 
@@ -2129,7 +2132,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             .Where(tile => tile.HasRoom)
             .ToList();
 
-        var reusePanes = previousLayout is not null && WorkspaceLayoutCoordinator.HasSamePaneIds(previousLayout, layout);
+        // 窗格集合一致时也未必能原地复用：主副屏布局与普通网格的 PaneId 集合相同，但 Dock 树拓扑不同
+        // （例如 4 格均分 ↔ 1 主 3 副），复用会把主副屏方案静默套在旧网格上，
+        // 同时 IsHeroLayout 仍按旧树判断。拓扑不一致必须重建，否则用户看到的是上一次的布局。
+        var heroTopologyChanged = previousLayout is not null &&
+            WorkspaceDockBuilder.ContainsDockId(previousLayout, HeroDockId) !=
+            WorkspaceDockBuilder.ContainsDockId(layout, HeroDockId);
+        // 拓扑一致时把方案里保存的比例套回现有树；比例套不上说明结构仍有差异，同样走重建。
+        var reusePanes = previousLayout is not null &&
+            !heroTopologyChanged &&
+            WorkspaceLayoutCoordinator.HasSamePaneIds(previousLayout, layout) &&
+            WorkspaceDockBuilder.TryApplyProportions(previousLayout, layout);
         var enteringFreeform = freeformDocument is not null && !IsFreeformMode;
         // 目标是自由布局且宿主结构会变化（从平铺进入，或自由方案重建）时，必须先让视图切宿主：
         // 否则翻转模式后画布立刻显现，同一个 MpvPlayerView 会被 Dock 与画布两个 ContentPresenter 争用而闪退。
@@ -2148,7 +2161,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         {
             // 从平铺进入自由布局时宿主已切换、播放器已解绑，必须等画布挂好窗格后再统一起播。
             var startPlayersImmediately = !enteringFreeform;
-            var slotsByPane = profile.Slots.ToDictionary(slot => slot.PaneId);
+            // 方案槽位理论上按 PaneId 唯一，但数据库里一旦出现重复槽位（历史数据/并发保存），
+            // ToDictionary 会抛 ArgumentException 直接打断方案切换；这里收敛为每个 PaneId 取第一条。
+            var slotsByPane = profile.Slots
+                .GroupBy(slot => slot.PaneId)
+                .ToDictionary(group => group.Key, group => group.First());
             foreach (var oldTile in WorkspaceDockBuilder.EnumerateTiles(previousLayout))
             {
                 slotsByPane.TryGetValue(oldTile.PaneId, out var slot);
@@ -2182,7 +2199,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
 
             LayoutProfiles.NotifyProfileLoaded(profile);
             SetCustomLayout(profile.IsCustomLayout);
-            SetHeroLayout(WorkspaceDockBuilder.ContainsDockId(previousLayout, "workspace-hero"));
+            // 复用分支不替换 Dock 树，主副屏标记必须按目标方案判断；否则「网格 → 主副屏」会被
+            // 旧树判成网格（真正的拓扑差异已在 reusePanes 里拦下并走重建）。
+            SetHeroLayout(WorkspaceDockBuilder.ContainsDockId(layout, HeroDockId));
             if (freeformDocument is not null)
             {
                 if (enteringFreeform)
@@ -2199,6 +2218,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             GridRows = oldDimensions.Rows;
             GridColumns = oldDimensions.Columns;
             LayoutProfiles.MarkClean();
+            // 未重建 Dock 树，但刚把方案里保存的分割比例套回模型；通知视图把可见分割条同步到新比例。
+            ProportionsRestored?.Invoke(this, EventArgs.Empty);
             StatusText = LayoutLoadStatusLogic.InPlace(profile.Name, freeformDocument is not null);
             SyncDanmakuSubscriptions();
             if (enteringFreeform)
@@ -2230,35 +2251,27 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         GridRows = dimensions.Rows;
         GridColumns = dimensions.Columns;
         SetCustomLayout(profile.IsCustomLayout);
-        SetHeroLayout(WorkspaceDockBuilder.ContainsDockId(layout, "workspace-hero"));
+        SetHeroLayout(WorkspaceDockBuilder.ContainsDockId(layout, HeroDockId));
         if (freeformDocument is not null)
         {
             FreeformApplyRequested?.Invoke(this, freeformDocument);
         }
 
+        // 重建分支同样要同步「已加载方案」基准：否则内部记录的仍是上一个方案，
+        // 后续切换/回滚会以旧方案为基准判断是否重复加载。
+        LayoutProfiles.NotifyProfileLoaded(profile);
         LayoutProfiles.MarkClean();
         _suppressLayoutTracking = false;
         AttachLayoutTracking(layout);
         WireTileInteractions(layout);
         NotifyWorkspaceSummaryChanged();
 
-        // 差集只销毁被移除的房间；交集播放器已转移，不重新拉流。
-        foreach (var roomId in diff.Removed)
-        {
-            if (!previousByRoom.TryGetValue(roomId, out var oldTile))
-            {
-                continue;
-            }
-
-            _players.RemovePlayer(oldTile);
-        }
-
         StatusText = LayoutLoadStatusLogic.Describe(
             profile.Name,
             rebuilt,
             diff.HasChanges,
             newTiles.Count,
-            transferred,
+            transferred: 0,
             diff.Removed.Count,
             diff.Added.Count);
 

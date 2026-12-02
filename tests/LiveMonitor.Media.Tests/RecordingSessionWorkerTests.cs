@@ -222,6 +222,51 @@ public sealed class RecordingSessionWorkerTests
     }
 
     [Fact]
+    public async Task PartRestart_FirstAttemptFailsAndRaisesExited_SecondAttemptContinuesWithoutImmediateKill()
+    {
+        await using var harness = new WorkerHarness();
+        harness.SetLive();
+
+        // 第 0 次续段：启动失败，并且在释放录制器时同步抛出「已退出」事件。
+        // 旧实现只在重试循环外清一次 _recorderExited，这条迟到的退出事件会一直保留，
+        // 导致第 1 次成功起流的新分段在下一轮监控里被误判为「已退出」而立刻销毁重开。
+        harness.RecorderConfigs.Enqueue(recorder =>
+        {
+            recorder.StartException = new InvalidOperationException("续段启动失败（测试注入）");
+            recorder.DisposeHook = () => recorder.RaiseExit(9, "续段启动失败");
+        });
+
+        var worker = harness.CreateWorker();
+        await worker.StartAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        worker.StartMonitoring();
+
+        var initial = harness.Recorders[0];
+        initial.RaiseAnchor(harness.Clock.Now);
+        harness.Clock.Advance(TimeSpan.FromSeconds(4));
+        initial.RaiseProgress(TimeSpan.FromSeconds(4), 4096, 1600);
+        initial.RaiseExit(1, "CDN 断流");
+
+        await RecordingManagerHarness.WaitUntilAsync(
+            () => harness.Host.StatusMessages.Count >= 1,
+            timeoutMilliseconds: 8000,
+            message: "等待分段续录成功超时。");
+
+        Assert.Equal(3, harness.Recorders.Count);
+        var restarted = harness.Recorders[2];
+        Assert.True(restarted.IsRunning, "第 1 次续段重试成功后录制器应保持运行。");
+        Assert.Equal(0, restarted.DisposeCount);
+        Assert.Single(harness.Host.StatusMessages);
+
+        // 再等若干轮监控心跳：健康分段绝不能被迟到的退出事件误判而销毁重开。
+        await Task.Delay(300);
+
+        Assert.Equal(3, harness.Recorders.Count);
+        Assert.True(restarted.IsRunning);
+        Assert.Equal(0, restarted.DisposeCount);
+        Assert.Single(harness.Host.StatusMessages);
+    }
+
+    [Fact]
     public async Task FinalizeAsync_WhenMergeFails_KeepsCompletedStatusWithMergeNote()
     {
         await using var harness = new WorkerHarness();
@@ -514,6 +559,9 @@ public sealed class RecordingSessionWorkerTests
             }
         }
 
+        /// <summary>按创建顺序消费的录制器预置配置（分段续录时由 RecorderFactory 创建录制器）。</summary>
+        public Queue<Action<FakeFullStreamRecorder>> RecorderConfigs { get; } = new();
+
         public void SetLive() => Provider.Status = new RoomStatus(
             "1001",
             Provider.Platform,
@@ -610,6 +658,11 @@ public sealed class RecordingSessionWorkerTests
             lock (_sync)
             {
                 var recorder = new FakeFullStreamRecorder();
+                if (RecorderConfigs.Count > 0)
+                {
+                    RecorderConfigs.Dequeue()(recorder);
+                }
+
                 _recorders.Add(recorder);
                 return recorder;
             }

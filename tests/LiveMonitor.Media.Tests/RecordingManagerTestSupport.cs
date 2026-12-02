@@ -381,6 +381,9 @@ internal sealed class FakeFullStreamRecorder : IFullStreamRecorder
     /// <summary>StartAsync 执行中的可选异步钩子：用于把启动流程卡在录制器真正开跑之前。</summary>
     public Func<Task>? StartHook { get; set; }
 
+    /// <summary>DisposeAsync 执行中的可选钩子：用于模拟录制器释放期间同步抛出「已退出」事件。</summary>
+    public Action? DisposeHook { get; set; }
+
     public TaskCompletionSource<bool> StartTcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public async Task StartAsync(StreamQuality sourceQuality, string outputMkvPath, CancellationToken ct = default)
@@ -424,6 +427,7 @@ internal sealed class FakeFullStreamRecorder : IFullStreamRecorder
     {
         DisposeCount++;
         IsRunning = false;
+        DisposeHook?.Invoke();
         return ValueTask.CompletedTask;
     }
 

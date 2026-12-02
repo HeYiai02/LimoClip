@@ -1112,6 +1112,88 @@ public sealed class RecordingManagerTests
     }
 
     [Fact]
+    public async Task RetryLoop_WhenAutoRecordDisabledBeforeDue_DoesNotStartRecording()
+    {
+        var retryTick = new SemaphoreSlim(0);
+        await using var harness = CreateRetryHarness(retryTick);
+        var room = harness.AddRoom();
+        harness.Targets.Set(room.Id, autoRecordEnabled: true);
+        harness.SetLive();
+        await harness.InitializeAsync();
+        await harness.Manager.StartAsync(room);
+        harness.Recorder.RaiseAnchor(harness.Clock.Now);
+        harness.Recorder.RaiseProgress(TimeSpan.FromSeconds(1), 1024, 800);
+
+        // 推进到卡死判定：走「自然结束」路径把房间排入断流续录队列。
+        harness.Clock.Advance(TimeSpan.FromSeconds(31));
+        await RecordingManagerHarness.WaitUntilAsync(
+            () => harness.Logs.Any(log => log.Contains("尝试续录")),
+            timeoutMilliseconds: 8000,
+            message: "等待断流续录排队超时。");
+        await RecordingManagerHarness.WaitUntilAsync(() => !harness.Manager.IsRecording(room.Id));
+        Assert.Single(harness.Completed);
+
+        var statusCallsBefore = harness.Provider.StatusCalls;
+
+        // 续录到点前用户关闭了自动录制：目标仓库已落库，但内存中的续录队列要等巡检自己复核。
+        harness.Targets.Set(room.Id, autoRecordEnabled: false);
+        harness.Clock.Advance(TimeSpan.FromSeconds(6));
+        retryTick.Release();
+
+        await RecordingManagerHarness.WaitUntilAsync(
+            () => harness.Logs.Any(log => log.Contains("自动录制已关闭，取消断流续录")),
+            timeoutMilliseconds: 8000,
+            message: "等待续录巡检取消任务超时。");
+
+        // 关闭自动录制后巡检只取消续录，不得再查开播状态、更不得起录。
+        Assert.False(harness.Manager.IsRecording(room.Id));
+        Assert.Single(harness.Recorders);
+        Assert.Equal(statusCallsBefore, harness.Provider.StatusCalls);
+        Assert.DoesNotContain(harness.Logs, log => log.Contains("断流续录成功"));
+
+        // 再放行一轮巡检：取消后的续录项不得残留成可反复起录的脏状态。
+        harness.Clock.Advance(TimeSpan.FromSeconds(60));
+        retryTick.Release();
+        await Task.Delay(200);
+        Assert.False(harness.Manager.IsRecording(room.Id));
+        Assert.Single(harness.Recorders);
+    }
+
+    [Fact]
+    public async Task RetryLoop_WhenRoomManuallySuppressed_DoesNotClearSuppressionOrRestart()
+    {
+        var retryTick = new SemaphoreSlim(0);
+        await using var harness = CreateRetryHarness(retryTick);
+        var room = harness.AddRoom();
+        harness.Targets.Set(room.Id, autoRecordEnabled: true);
+        harness.SetLive();
+        await harness.InitializeAsync();
+        await harness.Manager.StartAsync(room);
+        harness.Recorder.RaiseAnchor(harness.Clock.Now);
+        harness.Recorder.RaiseProgress(TimeSpan.FromSeconds(1), 1024, 800);
+
+        harness.Clock.Advance(TimeSpan.FromSeconds(31));
+        await RecordingManagerHarness.WaitUntilAsync(
+            () => harness.Logs.Any(log => log.Contains("尝试续录")),
+            timeoutMilliseconds: 8000,
+            message: "等待断流续录排队超时。");
+        await RecordingManagerHarness.WaitUntilAsync(() => !harness.Manager.IsRecording(room.Id));
+
+        // 「续录已排期」之后用户手动停录：对无活动录制的 StopAsync 是空操作、不会落抑制标记，
+        // 这里直接注入抑制状态，稳定复现「续录巡检与手动停录交错」的竞态窗口。
+        SeedManualStopSuppression(harness.Manager, room.Id);
+        harness.Clock.Advance(TimeSpan.FromSeconds(6));
+        retryTick.Release();
+        await Task.Delay(300);
+
+        // 抑制优先：巡检既不得起录，也不得把用户刚置上的抑制标记清掉。
+        Assert.False(harness.Manager.IsRecording(room.Id));
+        Assert.Single(harness.Recorders);
+        Assert.True(((IRecordingTargetPollerHost)harness.Manager).IsAutoRestartSuppressed(room.Id));
+        Assert.DoesNotContain(harness.Logs, log => log.Contains("断流续录成功"));
+    }
+
+    [Fact]
     public async Task Initialize_RecoversAllUnfinishedStatuses_AndIsIdempotent()
     {
         await using var harness = CreateHarness();
@@ -1265,6 +1347,37 @@ public sealed class RecordingManagerTests
         => new(delay: static (delay, ct) => delay >= TimeSpan.FromSeconds(1)
             ? Task.Delay(Timeout.InfiniteTimeSpan, ct)
             : Task.Delay(delay, ct));
+
+    /// <summary>
+    /// 断流续录专用 harness：5 秒的重试节拍改为手动放行，其余长延时直接挂起，
+    /// 让测试可以确定性地在「续录到点」时点观察巡检行为。
+    /// </summary>
+    private static RecordingManagerHarness CreateRetryHarness(SemaphoreSlim retryTick)
+        => new(delay: (delay, ct) =>
+        {
+            if (delay == TimeSpan.FromSeconds(5))
+            {
+                return retryTick.WaitAsync(ct);
+            }
+
+            return delay < TimeSpan.FromSeconds(1)
+                ? Task.Delay(delay, ct)
+                : Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        });
+
+    /// <summary>
+    /// 直接给管理器注入「手动停录」抑制标记：公开 API 只在存在活动录制时才会落抑制，
+    /// 无法构造「续录已排期、随后手动停录」这个真实竞态窗口，因此测试需要白盒注入。
+    /// </summary>
+    private static void SeedManualStopSuppression(RecordingManager manager, Guid roomId)
+    {
+        var field = typeof(RecordingManager).GetField(
+            "_suppressedRooms",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var suppressed = field?.GetValue(manager);
+        Assert.NotNull(suppressed);
+        field!.FieldType.GetMethod("Add")!.Invoke(suppressed, new object[] { roomId });
+    }
 
     private static async Task<string?> TryStartCapturingFailureAsync(RecordingManager manager, LiveRoom room)
     {

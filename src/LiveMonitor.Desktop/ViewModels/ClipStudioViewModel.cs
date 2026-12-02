@@ -185,6 +185,13 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
                 return;
             }
 
+            // 同一场次已经在剪辑台打开（如刷新列表后重建了下拉项）时不重复全量加载：
+            // 重开会重新探测视频、重置选区与 ASR 结果，导致「录制结束切离线」刚恢复的状态被冲掉。
+            if (_currentSession is not null && _currentSession.Id == value.Session.Id && HasVideo)
+            {
+                return;
+            }
+
             _ = OpenSessionAsync(value.Session);
         }
     }
@@ -450,15 +457,17 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
                         Sessions.Add(new ClipSessionOption(session));
                     }
                 }
+
+                // 恢复选中项必须留在抑制块内：块外赋值会触发 setter 自动重开场次，
+                // 把「录制结束切离线」刚恢复的选区/播放位置/ASR 结果整体重置。
+                if (previousId is { } id)
+                {
+                    SelectedSession = Sessions.FirstOrDefault(item => item.Session.Id == id);
+                }
             }
             finally
             {
                 _suppressSessionOpen = false;
-            }
-
-            if (previousId is { } id)
-            {
-                SelectedSession = Sessions.FirstOrDefault(item => item.Session.Id == id);
             }
         }
         catch (Exception ex)
@@ -618,6 +627,12 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
             if (session is not null)
             {
                 await LoadHighlightsAsync(session, metadata.Duration, ct, offsetMap).ConfigureAwait(true);
+
+                // 高光加载期间用户可能已切到别的录像：旧加载不得继续触发播放器重载。
+                if (version != _loadVersion || _disposed)
+                {
+                    return;
+                }
             }
 
             Export.SetGeneratedOutputFileName(videoPath, _inPoint, _outPoint);
@@ -751,6 +766,13 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
             var events = await _highlights
                 .GetByRecordingSessionAsync(session.Id, MaxHighlightCount, ct)
                 .ConfigureAwait(true);
+
+            // 取消后不得再把旧场次的高能写进集合（调用方可能已切到新场次）。
+            if (ct.IsCancellationRequested || _disposed)
+            {
+                return;
+            }
+
             var startOffset = new DateTimeOffset(session.StartedAt.ToUniversalTime().Ticks, TimeSpan.Zero);
             var projections = ClipStudioPresentationLogic.ProjectHighlights(events, startOffset, duration, offsetMap);
             var markers = new List<ClipHighlightMarker>(projections.Count);
