@@ -358,6 +358,188 @@ public sealed class SegmentMergerTests : IAsyncLifetime
         Assert.False(File.Exists(outputPath));
     }
 
+    [Fact]
+    public async Task MergeAsync_WhenFfmpegFails_DoesNotLeavePartialTargetFileOnDisk()
+    {
+        var directory = Path.Combine(_directory, "partial-failure");
+        Directory.CreateDirectory(directory);
+        var firstPath = Path.Combine(directory, "part-000.mkv");
+        var secondPath = Path.Combine(directory, "part-001.mkv");
+        await File.WriteAllBytesAsync(firstPath, new byte[] { 0x10, 0x20, 0x30, 0x40 });
+        await File.WriteAllBytesAsync(secondPath, new byte[] { 0x50, 0x60, 0x70, 0x80 });
+
+        var measureArgsLog = Path.Combine(directory, "measure-args.txt");
+        var concatArgsLog = Path.Combine(directory, "concat-args.txt");
+        var fakeFfmpeg = Path.Combine(directory, "fake-ffmpeg.cmd");
+        // 测时长阶段成功返回 1 秒；concat 阶段先往目标路径写半截字节再非零退出，模拟中途失败。
+        var script = string.Join(
+            "\r\n",
+            "@echo off",
+            "setlocal enabledelayedexpansion",
+            "set \"ARGS=%*\"",
+            "set \"LAST=\"",
+            "for %%A in (%*) do set \"LAST=%%~A\"",
+            "echo !ARGS! | findstr /C:\"-progress\" >nul",
+            "if !errorlevel! equ 0 (",
+            $"  echo !ARGS!>>\"{measureArgsLog}\"",
+            "  echo out_time_us=1000000",
+            "  exit /b 0",
+            ")",
+            $"echo !ARGS!>>\"{concatArgsLog}\"",
+            "echo partial-corrupt-data>\"!LAST!\"",
+            "echo simulated concat failure 1>&2",
+            "exit /b 1");
+        await File.WriteAllTextAsync(fakeFfmpeg, script);
+
+        var merger = new FfmpegSegmentMerger(fakeFfmpeg);
+        var outputPath = Path.Combine(directory, "merged.mkv");
+
+        var result = await merger.MergeAsync(
+            outputPath,
+            new[]
+            {
+                new RecordedSegment(firstPath, TimeSpan.Zero, null),
+                new RecordedSegment(secondPath, TimeSpan.Zero, null),
+            });
+
+        Assert.False(result.Merged);
+        Assert.False(File.Exists(outputPath), "合并失败后目标路径不应残留半成品文件。");
+        Assert.False(File.Exists(outputPath + ".merging.tmp"), "合并失败后临时输出文件应被清理。");
+        Assert.False(File.Exists(outputPath + ".concat.txt"), "合并失败后 concat 清单文件应被清理。");
+        Assert.True(File.Exists(firstPath));
+        Assert.True(File.Exists(secondPath));
+        Assert.Contains("-nostdin", await File.ReadAllTextAsync(measureArgsLog));
+        Assert.Contains("-nostdin", await File.ReadAllTextAsync(concatArgsLog));
+    }
+
+    [Fact]
+    public async Task MergeAsync_WhenFfmpegFails_PreservesExistingTargetFile()
+    {
+        var directory = Path.Combine(_directory, "preserve-existing");
+        Directory.CreateDirectory(directory);
+        var firstPath = Path.Combine(directory, "part-000.mkv");
+        var secondPath = Path.Combine(directory, "part-001.mkv");
+        await File.WriteAllBytesAsync(firstPath, new byte[] { 0x10, 0x20, 0x30, 0x40 });
+        await File.WriteAllBytesAsync(secondPath, new byte[] { 0x50, 0x60, 0x70, 0x80 });
+
+        var outputPath = Path.Combine(directory, "merged.mkv");
+        var originalContent = "existing-valid-recording"u8.ToArray();
+        await File.WriteAllBytesAsync(outputPath, originalContent);
+
+        var fakeFfmpeg = Path.Combine(directory, "fake-ffmpeg.cmd");
+        var script = string.Join(
+            "\r\n",
+            "@echo off",
+            "setlocal enabledelayedexpansion",
+            "set \"ARGS=%*\"",
+            "set \"LAST=\"",
+            "for %%A in (%*) do set \"LAST=%%~A\"",
+            "echo !ARGS! | findstr /C:\"-progress\" >nul",
+            "if !errorlevel! equ 0 (",
+            "  echo out_time_us=1000000",
+            "  exit /b 0",
+            ")",
+            "echo corrupted-overwrite>\"!LAST!\"",
+            "exit /b 1");
+        await File.WriteAllTextAsync(fakeFfmpeg, script);
+
+        var merger = new FfmpegSegmentMerger(fakeFfmpeg);
+        var result = await merger.MergeAsync(
+            outputPath,
+            new[]
+            {
+                new RecordedSegment(firstPath, TimeSpan.Zero, null),
+                new RecordedSegment(secondPath, TimeSpan.Zero, null),
+            });
+
+        Assert.False(result.Merged);
+        Assert.Equal(originalContent, await File.ReadAllBytesAsync(outputPath));
+        Assert.False(File.Exists(outputPath + ".merging.tmp"));
+    }
+
+    [Fact]
+    public async Task MergeAsync_AudioOnlySegments_MeasuresAndMergesSuccessfully()
+    {
+        if (_ffmpegPath is null)
+        {
+            return; // 本机缺少 ffmpeg 时跳过；CI 缺 ffmpeg 会在 InitializeAsync 中失败。
+        }
+
+        var directory = Path.Combine(_directory, "audio-only");
+        Directory.CreateDirectory(directory);
+        var firstPath = Path.Combine(directory, "part-000.mkv");
+        var secondPath = Path.Combine(directory, "part-001.mkv");
+        await CreateTestAudioOnlyAsync(firstPath);
+        await CreateTestAudioOnlyAsync(secondPath);
+
+        var merger = new FfmpegSegmentMerger(_ffmpegPath);
+        var outputPath = Path.Combine(directory, "merged-audio.mkv");
+
+        var result = await merger.MergeAsync(
+            outputPath,
+            new[]
+            {
+                new RecordedSegment(firstPath, TimeSpan.Zero, null),
+                new RecordedSegment(secondPath, TimeSpan.Zero, null),
+            });
+
+        Assert.True(result.Merged, result.ErrorMessage);
+        Assert.Null(result.ErrorMessage);
+        Assert.InRange(result.Duration.TotalSeconds, 1.8, 2.2);
+        Assert.True(File.Exists(outputPath));
+        Assert.True(result.FileSizeBytes > 0);
+        Assert.False(File.Exists(firstPath));
+        Assert.False(File.Exists(secondPath));
+        Assert.False(File.Exists(outputPath + ".merging.tmp"));
+        Assert.Equal(0, await RunFfmpegAsync(new[] { "-v", "error", "-i", outputPath, "-f", "null", "-" }));
+    }
+
+    [Theory]
+    [InlineData(-1L, 120)]
+    [InlineData(0L, 120)]
+    [InlineData(100L * 1024 * 1024, 125)]
+    [InlineData(10L * 1024 * 1024 * 1024, 632)]
+    [InlineData(100L * 1024 * 1024 * 1024, 3600)]
+    public void ComputeMergeTimeout_ScalesWithTotalBytesAndClampsBounds(long totalSizeBytes, int expectedSeconds)
+    {
+        Assert.Equal(
+            TimeSpan.FromSeconds(expectedSeconds),
+            FfmpegSegmentMerger.ComputeMergeTimeout(totalSizeBytes));
+    }
+
+    [Fact]
+    public async Task MergeAsync_WithProcessJobGuard_AssignsAndMergesSuccessfully()
+    {
+        if (_ffmpegPath is null)
+        {
+            return; // 本机缺少 ffmpeg 时跳过；CI 缺 ffmpeg 会在 InitializeAsync 中失败。
+        }
+
+        var directory = Path.Combine(_directory, "job-guard");
+        Directory.CreateDirectory(directory);
+        var firstPath = Path.Combine(directory, "part-000.mkv");
+        var secondPath = Path.Combine(directory, "part-001.mkv");
+        await CreateTestVideoAsync(firstPath);
+        await CreateTestVideoAsync(secondPath);
+
+        using var jobGuard = new ProcessJobGuard();
+        var merger = new FfmpegSegmentMerger(_ffmpegPath, jobGuard: jobGuard);
+        var outputPath = Path.Combine(directory, "merged-guarded.mkv");
+
+        var result = await merger.MergeAsync(
+            outputPath,
+            new[]
+            {
+                new RecordedSegment(firstPath, TimeSpan.Zero, null),
+                new RecordedSegment(secondPath, TimeSpan.Zero, null),
+            });
+
+        Assert.True(result.Merged, result.ErrorMessage);
+        Assert.InRange(result.Duration.TotalSeconds, 1.8, 2.2);
+        Assert.True(File.Exists(outputPath));
+        Assert.False(File.Exists(outputPath + ".merging.tmp"));
+    }
+
     private async Task CreateTestVideoAsync(string path)
     {
         var exitCode = await RunFfmpegAsync(
@@ -366,6 +548,20 @@ public sealed class SegmentMergerTests : IAsyncLifetime
                 "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10",
                 "-c:v", "mpeg4", "-q:v", "5",
+                path,
+            });
+        Assert.Equal(0, exitCode);
+        Assert.True(File.Exists(path));
+    }
+
+    private async Task CreateTestAudioOnlyAsync(string path)
+    {
+        var exitCode = await RunFfmpegAsync(
+            new[]
+            {
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-vn", "-c:a", "aac", "-b:a", "64k",
                 path,
             });
         Assert.Equal(0, exitCode);

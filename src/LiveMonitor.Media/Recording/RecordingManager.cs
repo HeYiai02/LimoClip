@@ -124,7 +124,8 @@ public sealed class RecordingManager
             segmentMerger,
             _clock,
             _delay,
-            monitorInterval ?? DefaultMonitorInterval);
+            monitorInterval ?? DefaultMonitorInterval,
+            _jobGuard);
         _poller = new RecordingTargetPoller(
             _rooms,
             _targets,
@@ -1211,7 +1212,7 @@ public sealed class RecordingManager
             ISegmentMerger merger;
             try
             {
-                merger = _workerContext.SegmentMerger ?? new FfmpegSegmentMerger(FfmpegLocator.Locate(), _log);
+                merger = _workerContext.SegmentMerger ?? new FfmpegSegmentMerger(FfmpegLocator.Locate(), _log, _jobGuard);
             }
             catch (Exception ex)
             {

@@ -61,7 +61,8 @@ internal sealed class RecordingSessionWorkerContext
         ISegmentMerger? segmentMerger,
         Func<DateTimeOffset> clock,
         Func<TimeSpan, CancellationToken, Task> delay,
-        TimeSpan monitorInterval)
+        TimeSpan monitorInterval,
+        ProcessJobGuard? jobGuard = null)
     {
         Host = host ?? throw new ArgumentNullException(nameof(host));
         HighlightTracker = highlightTracker ?? throw new ArgumentNullException(nameof(highlightTracker));
@@ -71,6 +72,7 @@ internal sealed class RecordingSessionWorkerContext
         Clock = clock ?? throw new ArgumentNullException(nameof(clock));
         Delay = delay ?? throw new ArgumentNullException(nameof(delay));
         MonitorInterval = monitorInterval;
+        JobGuard = jobGuard;
     }
 
     /// <summary>录制中心宿主回调。</summary>
@@ -96,6 +98,9 @@ internal sealed class RecordingSessionWorkerContext
 
     /// <summary>监控循环节拍。</summary>
     public TimeSpan MonitorInterval { get; }
+
+    /// <summary>Windows Job Object 守卫，供默认合并器托管 ffmpeg 子进程。</summary>
+    public ProcessJobGuard? JobGuard { get; }
 }
 
 /// <summary>
@@ -1061,7 +1066,7 @@ internal sealed class RecordingSessionWorker
         {
             try
             {
-                merger = new FfmpegSegmentMerger(FfmpegLocator.Locate(), _context.Host.Log);
+                merger = new FfmpegSegmentMerger(FfmpegLocator.Locate(), _context.Host.Log, _context.JobGuard);
             }
             catch (Exception ex)
             {

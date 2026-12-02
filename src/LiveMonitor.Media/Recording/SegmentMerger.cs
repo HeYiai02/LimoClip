@@ -198,14 +198,32 @@ public static class SegmentMergeRetryPolicy
 /// <summary>基于 ffmpeg concat demuxer 的默认实现：<c>-c copy</c> 无损拼接，不做重编码。</summary>
 public sealed class FfmpegSegmentMerger : ISegmentMerger
 {
+    /// <summary>估算合并超时时的保底磁盘吞吐（20 MB/s）。</summary>
+    private const long MinMergeThroughputBytesPerSecond = 20L * 1024 * 1024;
+    private const long MinMergeTimeoutSeconds = 120;
+    private const long MaxMergeTimeoutSeconds = 3600;
+
     private readonly string _ffmpegPath;
     private readonly Action<string>? _log;
+    private readonly ProcessJobGuard? _jobGuard;
 
-    public FfmpegSegmentMerger(string ffmpegPath, Action<string>? log = null)
+    public FfmpegSegmentMerger(
+        string ffmpegPath,
+        Action<string>? log = null,
+        ProcessJobGuard? jobGuard = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ffmpegPath);
         _ffmpegPath = ffmpegPath;
         _log = log;
+        _jobGuard = jobGuard;
+    }
+
+    /// <summary>按分片总字节数估算合并超时（保底 20 MB/s 吞吐，钳制在 120~3600 秒）。</summary>
+    internal static TimeSpan ComputeMergeTimeout(long totalSizeBytes)
+    {
+        var safeBytes = Math.Max(0L, totalSizeBytes);
+        var seconds = MinMergeTimeoutSeconds + safeBytes / MinMergeThroughputBytesPerSecond;
+        return TimeSpan.FromSeconds(Math.Clamp(seconds, MinMergeTimeoutSeconds, MaxMergeTimeoutSeconds));
     }
 
     public async Task<SegmentMergeResult> MergeAsync(
@@ -315,8 +333,17 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
 
         var trims = SegmentOverlapPlanner.ComputeStartTrims(existing);
         var listPath = outputPath + ".concat.txt";
+        var tempOutputPath = outputPath + ".merging.tmp";
         try
         {
+            var outputDirectory = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+            if (!string.IsNullOrWhiteSpace(outputDirectory))
+            {
+                Directory.CreateDirectory(outputDirectory);
+            }
+
+            TryDelete(tempOutputPath);
+
             var lines = new List<string>(existing.Count * 2);
             for (var index = 0; index < existing.Count; index++)
             {
@@ -332,6 +359,7 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
 
             var arguments = new List<string>
             {
+                "-nostdin",
                 "-hide_banner",
                 "-nostats",
                 "-loglevel",
@@ -347,14 +375,16 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
                 "-f",
                 "matroska",
                 "-y",
-                outputPath,
+                tempOutputPath,
             };
 
-            var (exitCode, stderrTail, timedOut) = await RunFfmpegAsync(arguments, ct).ConfigureAwait(false);
+            var (exitCode, stderrTail, timedOut) = await RunFfmpegAsync(arguments, totalSize, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
 
-            if (exitCode == 0 && File.Exists(outputPath) && TryGetFileLength(outputPath) > 0)
+            if (exitCode == 0 && File.Exists(tempOutputPath) && TryGetFileLength(tempOutputPath) > 0)
             {
+                File.Move(tempOutputPath, outputPath, overwrite: true);
+
                 foreach (var segment in existing)
                 {
                     TryDelete(segment.Path);
@@ -386,6 +416,7 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
         finally
         {
             TryDelete(listPath);
+            TryDelete(tempOutputPath);
         }
     }
 
@@ -435,6 +466,7 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
             };
+            startInfo.ArgumentList.Add("-nostdin");
             startInfo.ArgumentList.Add("-hide_banner");
             startInfo.ArgumentList.Add("-nostats");
             startInfo.ArgumentList.Add("-v");
@@ -442,7 +474,9 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
             startInfo.ArgumentList.Add("-i");
             startInfo.ArgumentList.Add(path);
             startInfo.ArgumentList.Add("-map");
-            startInfo.ArgumentList.Add("0:v:0");
+            startInfo.ArgumentList.Add("0:v:0?");
+            startInfo.ArgumentList.Add("-map");
+            startInfo.ArgumentList.Add("0:a:0?");
             startInfo.ArgumentList.Add("-c");
             startInfo.ArgumentList.Add("copy");
             startInfo.ArgumentList.Add("-progress");
@@ -456,6 +490,8 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
             {
                 return null;
             }
+
+            TryAssignJob(process);
 
             var stderrTask = process.StandardError.ReadToEndAsync(ct);
             long lastOutTimeMicroseconds = 0;
@@ -560,6 +596,7 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
 
     private async Task<(int ExitCode, string? StderrTail, bool TimedOut)> RunFfmpegAsync(
         IReadOnlyList<string> arguments,
+        long totalSizeBytes,
         CancellationToken ct)
     {
         var startInfo = new ProcessStartInfo
@@ -583,11 +620,13 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
             return (-1, "ffmpeg 进程启动失败。", false);
         }
 
+        TryAssignJob(process);
+
         // 必须持续读取 stdout/stderr，否则管道写满会让 ffmpeg 挂起。
         var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
         var stderrTask = process.StandardError.ReadToEndAsync(ct);
 
-        var timeout = TimeSpan.FromSeconds(Math.Clamp(60 + arguments.Count * 2, 60, 600));
+        var timeout = ComputeMergeTimeout(totalSizeBytes);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeout);
         var timedOut = false;
@@ -598,18 +637,47 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             timedOut = true;
+            TryKill(process);
+        }
+        catch (OperationCanceledException)
+        {
+            TryKill(process);
             try
             {
-                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
             }
-            catch (InvalidOperationException)
+            catch
             {
             }
+
+            throw;
         }
 
         var stderr = await ReadTailAsync(stderrTask).ConfigureAwait(false);
         await ReadTailAsync(stdoutTask).ConfigureAwait(false);
         return (timedOut ? -1 : process.ExitCode, stderr, timedOut);
+    }
+
+    private void TryAssignJob(Process process)
+    {
+        if (_jobGuard is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!_jobGuard.TryAssign(process) && _jobGuard.IsAvailable)
+            {
+                _log?.Invoke(
+                    $"把合并用 ffmpeg 挂到 Job Object 失败（Win32Error={_jobGuard.LastAssignError}），" +
+                    "宿主异常退出时可能残留 ffmpeg。");
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // 关闭阶段 JobGuard 可能已释放，不阻断当前流程。
+        }
     }
 
     private static async Task<string?> ReadTailAsync(Task<string> task)
