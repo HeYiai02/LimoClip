@@ -127,22 +127,34 @@ public sealed class DouyinDanmakuClient : IDanmakuClient
             _receiveTask = Task.Run(() => ReceiveLoopAsync(_lifetime.Token));
             _heartbeatTask = Task.Run(() => HeartbeatLoopAsync(_lifetime.Token));
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || _lifetime.IsCancellationRequested)
+        {
+            await DisposePendingConnectionAsync(connection).ConfigureAwait(false);
+            Interlocked.Exchange(ref _state, 0);
+            throw;
+        }
         catch (Exception ex)
         {
-            if (connection is not null)
-            {
-                try
-                {
-                    await connection.DisposeAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                    // 连接失败路径上清理由本方法负责，释放异常不再叠加抛出。
-                }
-            }
-
+            await DisposePendingConnectionAsync(connection).ConfigureAwait(false);
             Interlocked.Exchange(ref _state, 0);
             throw new InvalidOperationException(BuildConnectErrorMessage(ex), ex);
+        }
+    }
+
+    private static async Task DisposePendingConnectionAsync(IDouyinWebSocketConnection? connection)
+    {
+        if (connection is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            // 连接失败/取消路径上的清理由本方法负责，释放异常不再叠加抛出。
         }
     }
 
@@ -213,6 +225,12 @@ public sealed class DouyinDanmakuClient : IDanmakuClient
         {
             try
             {
+                var connection = _connection;
+                if (connection is null || connection.State != WebSocketState.Open)
+                {
+                    throw new WebSocketException("抖音弹幕连接已不再处于打开状态。");
+                }
+
                 await SendAsync(heartbeat, ct).ConfigureAwait(false);
                 await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
             }
@@ -225,7 +243,6 @@ public sealed class DouyinDanmakuClient : IDanmakuClient
                 // 心跳发送失败说明连接已不可用：主动触发一次断线通知（与接收循环共享单次触发保护），
                 // 让上层 DanmakuManager 进入退避重连，而不是静默退出后永不重连。
                 NotifyDisconnected(ex);
-                AbortConnection();
                 break;
             }
         }
@@ -321,6 +338,9 @@ public sealed class DouyinDanmakuClient : IDanmakuClient
     {
         if (Interlocked.Exchange(ref _disconnectedRaised, 1) != 0) return;
         if (_disconnectRequested) return;
+        // 先中止连接并取消后台循环，再回调上层：既保证另一条阻塞中的循环立即退出，
+        // 也避免订阅者同步调用 DisconnectAsync 把 _connection 置空后漏掉 Abort。
+        AbortConnection();
         Disconnected?.Invoke(failure);
     }
 
