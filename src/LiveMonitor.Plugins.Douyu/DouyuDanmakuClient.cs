@@ -71,6 +71,9 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
     /// </summary>
     internal Stream? ConnectionStreamOverride { get; set; }
 
+    /// <summary>测试接缝：覆盖等待 loginres 的超时时长，默认 10 秒。</summary>
+    internal TimeSpan JoinGroupTimeoutOverride { get; set; } = JoinGroupTimeout;
+
     public event Action<DanmakuMessage>? MessageReceived;
 
     public event Action<Exception?>? Disconnected;
@@ -104,6 +107,7 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
             // 后台循环只挂客户端生命周期令牌：调用方的连接令牌只约束连接/握手，
             // 若把它链接进循环令牌，调用方超时或取消会在无感知的情况下杀死收包与心跳循环，且永久不再重连。
             Interlocked.Exchange(ref _disconnectedRaised, 0);
+            _joinDeadline = DateTimeOffset.UtcNow.Add(JoinGroupTimeoutOverride);
             var lifetime = _cts.Token;
             _receiveLoop = RunReceiveLoopAsync(lifetime);
             _heartbeatLoop = RunHeartbeatLoopAsync(lifetime);
@@ -190,35 +194,65 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
             stream ??= _stream ?? throw new InvalidOperationException("斗鱼弹幕连接未建立。");
             var header = new byte[4];
             var joined = false;
+            _joinDeadline = DateTimeOffset.UtcNow.Add(JoinGroupTimeoutOverride);
 
             while (!ct.IsCancellationRequested)
             {
-                var read = await ReadExactAsync(stream, header, ct);
-                if (!read)
+                CancellationTokenSource? joinReadCts = null;
+                var readToken = ct;
+                if (!joined)
                 {
-                    // 服务端正常关闭连接（EOF）同样意味着弹幕流已不可用：必须通知上层退避重连，
-                    // 否则 DanmakuManager 永远收不到 Disconnected，表现为弹幕静默断流。
-                    failure = new EndOfStreamException("斗鱼弹幕服务端关闭了连接。");
-                    break;
-                }
-
-                var declared = BitConverter.ToInt32(header, 0);
-                if (declared <= 8 || declared > 1_000_000)
-                {
-                    throw new InvalidDataException($"斗鱼弹幕报文长度异常：{declared}");
-                }
-
-                var rest = new byte[declared];
-                var got = 0;
-                while (got < declared)
-                {
-                    var n = await stream.ReadAsync(rest.AsMemory(got, declared - got), ct);
-                    if (n <= 0)
+                    var remaining = (_joinDeadline ?? DateTimeOffset.UtcNow.Add(JoinGroupTimeoutOverride)) - DateTimeOffset.UtcNow;
+                    if (remaining <= TimeSpan.Zero)
                     {
-                        throw new IOException("斗鱼弹幕连接已断开。");
+                        throw new TimeoutException("斗鱼弹幕登录超时（未收到 loginres）。");
                     }
 
-                    got += n;
+                    joinReadCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    joinReadCts.CancelAfter(remaining);
+                    readToken = joinReadCts.Token;
+                }
+
+                bool read;
+                int declared;
+                byte[] rest;
+                try
+                {
+                    read = await ReadExactAsync(stream, header, readToken);
+                    if (!read)
+                    {
+                        // 服务端正常关闭连接（EOF）同样意味着弹幕流已不可用：必须通知上层退避重连，
+                        // 否则 DanmakuManager 永远收不到 Disconnected，表现为弹幕静默断流。
+                        failure = new EndOfStreamException("斗鱼弹幕服务端关闭了连接。");
+                        break;
+                    }
+
+                    declared = BitConverter.ToInt32(header, 0);
+                    if (declared <= 8 || declared > 1_000_000)
+                    {
+                        throw new InvalidDataException($"斗鱼弹幕报文长度异常：{declared}");
+                    }
+
+                    rest = new byte[declared];
+                    var got = 0;
+                    while (got < declared)
+                    {
+                        var n = await stream.ReadAsync(rest.AsMemory(got, declared - got), readToken);
+                        if (n <= 0)
+                        {
+                            throw new IOException("斗鱼弹幕连接已断开。");
+                        }
+
+                        got += n;
+                    }
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && joinReadCts is not null)
+                {
+                    throw new TimeoutException("斗鱼弹幕登录超时（未收到 loginres）。");
+                }
+                finally
+                {
+                    joinReadCts?.Dispose();
                 }
 
                 var packet = new byte[declared + 4];
@@ -268,10 +302,10 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
 
                 if (!joined)
                 {
-                    // 等 loginres；10 秒未收到说明服务器拒绝或协议变化。
+                    // 等 loginres；超时未收到说明服务器拒绝或协议变化。
                     if (_joinDeadline is { } deadline && DateTimeOffset.UtcNow > deadline)
                     {
-                        throw new InvalidOperationException("斗鱼弹幕登录超时（未收到 loginres）。");
+                        throw new TimeoutException("斗鱼弹幕登录超时（未收到 loginres）。");
                     }
                 }
                 else
@@ -299,7 +333,7 @@ public sealed class DouyuDanmakuClient : IDanmakuClient
         }
     }
 
-    private DateTimeOffset? _joinDeadline = DateTimeOffset.UtcNow.Add(JoinGroupTimeout);
+    private DateTimeOffset? _joinDeadline;
 
     private Task RunHeartbeatLoopAsync(CancellationToken ct) => RunHeartbeatLoopAsync(_stream, HeartbeatInterval, ct);
 

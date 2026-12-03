@@ -214,6 +214,65 @@ public sealed class DouyuDanmakuStreamTests
     }
 
     [Fact]
+    public async Task RunReceiveLoopAsync_ConstructedLongBeforeStart_DoesNotFalseTimeoutOnFirstPacket()
+    {
+        // 首包先收到非 loginres（如 pingreq），紧接着收到 loginres：
+        // 若 _joinDeadline 在构造时就提前计时，客户端构造很久后再开始收包会在首包直接误报登录超时。
+        var frames = new[]
+        {
+            "type@=pingreq/",
+            "type@=loginres/userid@=0/",
+            "type@=chatmsg/uid@=1/nn@=Tester/txt@=ok/",
+        }.SelectMany(ServerFrame).ToArray();
+
+        await using var stream = new DuplexRecordingStream(frames);
+        await using var client = new DouyuDanmakuClient("9999");
+
+        // 模拟客户端构造后过了很久才启动接收循环。
+        var deadlineField = typeof(DouyuDanmakuClient).GetField(
+            "_joinDeadline",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(deadlineField);
+        deadlineField!.SetValue(client, DateTimeOffset.UtcNow.AddMinutes(-5));
+
+        var messages = new List<DanmakuMessage>();
+        var disconnects = new List<Exception?>();
+        client.MessageReceived += message => messages.Add(message);
+        client.Disconnected += error => disconnects.Add(error);
+
+        await client.RunReceiveLoopAsync(stream, CancellationToken.None).WaitAsync(WaitTimeout);
+
+        Assert.Contains("type@=joingroup/rid@=9999/gid@=-9999/", stream.SentPayloads());
+        Assert.Single(messages);
+        // 正常收到 loginres 与弹幕后流到末尾才 EOF，不得提前误报登录超时。
+        var disconnect = Assert.Single(disconnects);
+        Assert.IsType<EndOfStreamException>(disconnect);
+    }
+
+    [Fact]
+    public async Task RunReceiveLoopAsync_BlackholeStreamWithoutLoginRes_TimesOutAndRaisesDisconnected()
+    {
+        await using var stream = new BlockingReadStream();
+        await using var client = new DouyuDanmakuClient("9999")
+        {
+            JoinGroupTimeoutOverride = TimeSpan.FromMilliseconds(100),
+        };
+        var disconnected = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Disconnected += error => disconnected.TrySetResult(error);
+
+        using var guardCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        var receiveTask = client.RunReceiveLoopAsync(stream, guardCts.Token);
+
+        var completed = await Task.WhenAny(disconnected.Task, Task.Delay(TimeSpan.FromSeconds(1)));
+        Assert.Same(disconnected.Task, completed);
+
+        await receiveTask.WaitAsync(WaitTimeout);
+        var error = await disconnected.Task;
+        var timeout = Assert.IsType<TimeoutException>(error);
+        Assert.Contains("loginres", timeout.Message);
+    }
+
+    [Fact]
     public async Task HeartbeatLoop_SendsMrklOnSchedule_UntilCancelled()
     {
         await using var stream = new DuplexRecordingStream(Array.Empty<byte>());
