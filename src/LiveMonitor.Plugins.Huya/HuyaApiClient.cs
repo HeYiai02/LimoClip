@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using LiveMonitor.Platforms;
@@ -75,24 +76,25 @@ internal sealed class HuyaApiClient : IDisposable
             ? token
             : await ResolveRoomNumberAsync(token, ct).ConfigureAwait(false);
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, string.Format(MobileProfileEndpoint, Uri.EscapeDataString(roomNumber)));
-        request.Headers.TryAddWithoutValidation("User-Agent", PlatformDefaults.UserAgent);
-        request.Headers.TryAddWithoutValidation("Referer", $"https://www.huya.com/{roomNumber}");
-        request.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
         var safeCookie = NormalizeCookie(cookie);
-        if (safeCookie is not null)
-        {
-            request.Headers.TryAddWithoutValidation("Cookie", safeCookie);
-        }
-
-        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        var body = await FetchProfileRoomJsonAsync(roomNumber, safeCookie, ct).ConfigureAwait(false);
 
         using var document = JsonDocument.Parse(body);
         var root = document.RootElement;
         var status = HuyaApiClientParsing.ReadStatus(root);
         var message = HuyaApiClientParsing.ReadMessage(root);
+
+        if (status != 200 && status != 422 && safeCookie is not null)
+        {
+            // 带过期 Cookie 收到非 422 业务错误时，回退匿名重试一次。
+            var anonymousBody = await FetchProfileRoomJsonAsync(roomNumber, safeCookie: null, ct).ConfigureAwait(false);
+            using var anonymousDocument = JsonDocument.Parse(anonymousBody);
+            var anonymousRoot = anonymousDocument.RootElement;
+            if (HuyaApiClientParsing.ReadStatus(anonymousRoot) == 200)
+            {
+                return BuildRoomSnapshot(anonymousRoot, roomNumber);
+            }
+        }
 
         if (status != 200)
         {
@@ -101,6 +103,33 @@ internal sealed class HuyaApiClient : IDisposable
                 : $"虎牙房间接口返回错误（status={status}）：{message}");
         }
 
+        return BuildRoomSnapshot(root, roomNumber);
+    }
+
+    private async Task<string> FetchProfileRoomJsonAsync(string roomNumber, string? safeCookie, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, string.Format(MobileProfileEndpoint, Uri.EscapeDataString(roomNumber)));
+        request.Headers.TryAddWithoutValidation("User-Agent", PlatformDefaults.UserAgent);
+        request.Headers.TryAddWithoutValidation("Referer", $"https://www.huya.com/{roomNumber}");
+        request.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
+        if (safeCookie is not null)
+        {
+            request.Headers.TryAddWithoutValidation("Cookie", safeCookie);
+        }
+
+        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        if (safeCookie is not null && response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            // Cookie 过期/被拒绝时自动降级匿名重试一次。
+            return await FetchProfileRoomJsonAsync(roomNumber, safeCookie: null, ct).ConfigureAwait(false);
+        }
+
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+    }
+
+    private static HuyaRoomSnapshot BuildRoomSnapshot(JsonElement root, string roomNumber)
+    {
         if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
         {
             throw new InvalidOperationException("虎牙房间接口返回数据不完整（缺少 data）。");

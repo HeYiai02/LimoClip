@@ -169,4 +169,41 @@ public sealed class DouyinApiClientTests
         Assert.Equal(4, qualities.Count);
         Assert.All(qualities, q => Assert.Equal(cookieHeader, q.RequiredHeaders["Cookie"]));
     }
+
+    [Fact]
+    public async Task GetRoomAsync_ExpiredCookieCausesRiskControl_FallsBackToAnonymousWithFreshTtwid()
+    {
+        const string expiredCookie = "sessionid=expired; ttwid=stale-ttwid";
+        var homeCalls = 0;
+        var handler = new DouyinTestData.StubHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/")
+            {
+                var n = Interlocked.Increment(ref homeCalls);
+                return DouyinTestData.HomepageResponse($"fresh-ttwid-{n}");
+            }
+
+            var cookieHeader = request.Headers.TryGetValues("Cookie", out var values) ? values.Single() : string.Empty;
+            if (cookieHeader.Contains("sessionid=expired", StringComparison.Ordinal))
+            {
+                return DouyinTestData.JsonResponse(DouyinTestData.RiskJson);
+            }
+
+            return DouyinTestData.JsonResponse(DouyinTestData.LiveJson);
+        });
+        using var http = DouyinTestData.CreateHttpClient(handler);
+        using var client = new DouyinApiClient(http);
+
+        var snapshot = await client.GetRoomAsync("141601416352", expiredCookie);
+
+        Assert.True(snapshot.IsLive);
+        var enterRequests = handler.Requests
+            .Where(r => r.RequestUri!.AbsoluteUri.Contains("webcast/room/web/enter", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(2, enterRequests.Length);
+        var fallbackCookie = Assert.Single(enterRequests[1].Headers.GetValues("Cookie"));
+        Assert.DoesNotContain("sessionid=expired", fallbackCookie, StringComparison.Ordinal);
+        Assert.StartsWith("ttwid=fresh-ttwid-", fallbackCookie, StringComparison.Ordinal);
+        Assert.All(snapshot.Qualities, q => Assert.Equal(fallbackCookie, q.RequiredHeaders["Cookie"]));
+    }
 }

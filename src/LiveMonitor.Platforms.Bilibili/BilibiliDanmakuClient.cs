@@ -66,6 +66,8 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
     private volatile bool _disconnectRequested;
     private int _disconnectedRaised;
     private string? _wbiMixinKey;
+    private bool _cookieAuthenticated;
+    private long _authenticatedUid;
     private DateTimeOffset _wbiMixinKeyExpiresAt;
 
     /// <param name="roomId">平台真实房间号（纯数字）。</param>
@@ -137,28 +139,59 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
             _connectInProgress = true;
         }
 
-        IBilibiliWebSocketConnection? socket = null;
         try
         {
             // 兜底清理上一次异常断开后可能残留的 socket/后台任务。
             await DisconnectCoreAsync().ConfigureAwait(false);
 
-            var server = await GetDanmuServerInfoAsync(ct).ConfigureAwait(false);
-            var buvid = await ResolveBuvidAsync(ct).ConfigureAwait(false);
-            var uid = BilibiliConnectionParsing.ParseOwnerUid(_cookie);
+            var nav = await GetNavSessionInfoAsync(ct).ConfigureAwait(false);
+            var effectiveCookie = nav.IsAuthenticated ? _cookie : null;
+            var uid = nav.IsAuthenticated ? nav.Uid : 0;
 
-            socket = _socketFactory();
-            await socket.ConnectAsync(server.WebSocketUri, ct).ConfigureAwait(false);
-            await socket
-                .SendAsync(
-                    BilibiliPacketParser.BuildAuthPacket(_numericRoomId, uid, server.Token, buvid),
-                    ct)
-                .ConfigureAwait(false);
+            IBilibiliWebSocketConnection connectedSocket;
+            List<DanmakuMessage> pendingMessages;
+            if (effectiveCookie is not null && uid > 0)
+            {
+                try
+                {
+                    (connectedSocket, pendingMessages) = await OpenAndAuthenticateAsync(
+                        effectiveCookie,
+                        nav.MixinKey,
+                        uid,
+                        ct).ConfigureAwait(false);
+                }
+                catch (Exception authEx) when (IsCookieAuthFallbackCandidate(authEx, ct))
+                {
+                    // 登录态中途过期/被服务端吊销（例如 WBI 缓存期内 SESSDATA 失效导致 uid 与 token 冲突）：
+                    // 清空已认证标记并回退游客态重连一次；若游客态也失败则保留原始异常，不掩盖网络/房间故障。
+                    InvalidateCookieAuthentication();
+                    try
+                    {
+                        (connectedSocket, pendingMessages) = await OpenAndAuthenticateAsync(
+                            effectiveCookie: null,
+                            nav.MixinKey,
+                            uid: 0,
+                            ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        throw authEx;
+                    }
+                }
+            }
+            else
+            {
+                (connectedSocket, pendingMessages) = await OpenAndAuthenticateAsync(
+                    effectiveCookie: null,
+                    nav.MixinKey,
+                    uid: 0,
+                    ct).ConfigureAwait(false);
+            }
 
-            var pendingMessages = await WaitForAuthReplyAsync(socket, ct).ConfigureAwait(false);
-
-            var connectedSocket = socket;
-            socket = null;
             var lifeCts = new CancellationTokenSource();
 
             lock (_sync)
@@ -184,6 +217,40 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
                 _heartbeatTask = heartbeatTask;
             }
         }
+        finally
+        {
+            lock (_sync)
+            {
+                _connectInProgress = false;
+            }
+        }
+    }
+
+    private async Task<(IBilibiliWebSocketConnection Socket, List<DanmakuMessage> PendingMessages)> OpenAndAuthenticateAsync(
+        string? effectiveCookie,
+        string mixinKey,
+        long uid,
+        CancellationToken ct)
+    {
+        IBilibiliWebSocketConnection? socket = null;
+        try
+        {
+            var server = await GetDanmuServerInfoAsync(effectiveCookie, mixinKey, ct).ConfigureAwait(false);
+            var buvid = await ResolveBuvidAsync(effectiveCookie, ct).ConfigureAwait(false);
+
+            socket = _socketFactory();
+            await socket.ConnectAsync(server.WebSocketUri, ct).ConfigureAwait(false);
+            await socket
+                .SendAsync(
+                    BilibiliPacketParser.BuildAuthPacket(_numericRoomId, uid, server.Token, buvid),
+                    ct)
+                .ConfigureAwait(false);
+
+            var pendingMessages = await WaitForAuthReplyAsync(socket, ct).ConfigureAwait(false);
+            var connectedSocket = socket;
+            socket = null;
+            return (connectedSocket, pendingMessages);
+        }
         catch
         {
             if (socket is not null)
@@ -200,12 +267,26 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
 
             throw;
         }
-        finally
+    }
+
+    private static bool IsCookieAuthFallbackCandidate(Exception ex, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested)
         {
-            lock (_sync)
-            {
-                _connectInProgress = false;
-            }
+            return false;
+        }
+
+        return ex is System.Net.WebSockets.WebSocketException
+            or InvalidOperationException
+            or HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden };
+    }
+
+    private void InvalidateCookieAuthentication()
+    {
+        lock (_sync)
+        {
+            _cookieAuthenticated = false;
+            _authenticatedUid = 0;
         }
     }
 
@@ -476,10 +557,12 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
         }
     }
 
-    private async Task<DanmuServerInfo> GetDanmuServerInfoAsync(CancellationToken ct)
+    private async Task<DanmuServerInfo> GetDanmuServerInfoAsync(
+        string? effectiveCookie,
+        string mixinKey,
+        CancellationToken ct)
     {
         // getDanmuInfo 已加风控：缺少 WBI 签名会返回 code=-352，这里始终签名后再请求。
-        var mixinKey = await GetWbiMixinKeyAsync(ct).ConfigureAwait(false);
         var signedQuery = BilibiliWbiSigner.Sign(
             new[]
             {
@@ -491,7 +574,7 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
             _clock().ToUnixTimeSeconds());
         var url = string.Concat(DanmuInfoUrl, "?", signedQuery);
 
-        using var document = await GetJsonAsync(url, ct).ConfigureAwait(false);
+        using var document = await GetJsonAsync(url, effectiveCookie, ct).ConfigureAwait(false);
         var root = document.RootElement;
 
         var code = JsonRead.Int(root, "code");
@@ -523,18 +606,18 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
         return new DanmuServerInfo(uri, token);
     }
 
-    private async Task<string> GetWbiMixinKeyAsync(CancellationToken ct)
+    private async Task<NavSessionInfo> GetNavSessionInfoAsync(CancellationToken ct)
     {
         var now = _clock();
         lock (_sync)
         {
             if (_wbiMixinKey is not null && now < _wbiMixinKeyExpiresAt)
             {
-                return _wbiMixinKey;
+                return new NavSessionInfo(_wbiMixinKey, _cookieAuthenticated, _authenticatedUid);
             }
         }
 
-        using var document = await GetJsonAsync(WbiNavUrl, ct).ConfigureAwait(false);
+        using var document = await GetJsonAsync(WbiNavUrl, _cookie, ct).ConfigureAwait(false);
         var root = document.RootElement;
         if (!root.TryGetProperty("data", out var data)
             || data.ValueKind != JsonValueKind.Object
@@ -552,20 +635,46 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
             throw new InvalidOperationException("B 站 WBI 签名初始化失败：nav 接口返回的 wbi_img 不完整。");
         }
 
+        // 同时校对登录态：Cookie 已过期时 /nav 返回 code=-101 / isLogin=false，
+        // 此时若仍把 Cookie 里残留的 DedeUserID 写入 op=7 认证包，会与游客 token 冲突并被服务端立即踢断。
+        var navCode = JsonRead.Int(root, "code");
+        var hasIsLogin = data.TryGetProperty("isLogin", out var isLoginElement)
+            && isLoginElement.ValueKind is JsonValueKind.True or JsonValueKind.False;
+        var isAuthenticated = _cookie is not null
+            && navCode == 0
+            && (!hasIsLogin || isLoginElement.GetBoolean());
+        long resolvedUid = 0;
+        if (isAuthenticated)
+        {
+            if (data.TryGetProperty("mid", out var midElement)
+                && midElement.ValueKind == JsonValueKind.Number
+                && midElement.TryGetInt64(out var mid)
+                && mid > 0)
+            {
+                resolvedUid = mid;
+            }
+            else
+            {
+                resolvedUid = BilibiliConnectionParsing.ParseOwnerUid(_cookie);
+            }
+        }
+
         var mixinKey = BilibiliWbiSigner.CreateMixinKey(imgKey, subKey);
         lock (_sync)
         {
             _wbiMixinKey = mixinKey;
+            _cookieAuthenticated = isAuthenticated;
+            _authenticatedUid = resolvedUid;
             _wbiMixinKeyExpiresAt = now + WbiKeyCacheLifetime;
         }
 
-        return mixinKey;
+        return new NavSessionInfo(mixinKey, isAuthenticated, resolvedUid);
     }
 
-    /// <summary>从 wbi_img 的图片 URL 里取文件名 key（如 .../7cd0...c.png → 7cd0...c）。</summary>
-    private async Task<string> ResolveBuvidAsync(CancellationToken ct)
+    /// <summary>解析设备指纹 buvid3；未登录或过期降级游客态时走 spi 匿名拉取。</summary>
+    private async Task<string> ResolveBuvidAsync(string? effectiveCookie, CancellationToken ct)
     {
-        var cookieBuvid = BilibiliConnectionParsing.GetCookieValue(_cookie, "buvid3");
+        var cookieBuvid = BilibiliConnectionParsing.GetCookieValue(effectiveCookie, "buvid3");
         if (!string.IsNullOrEmpty(cookieBuvid))
         {
             return cookieBuvid;
@@ -574,7 +683,7 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
         // 游客态取 buvid3；接口失败降级为空串，不阻断弹幕连接（代价是无法拿到真实 uid）。
         try
         {
-            using var document = await GetJsonAsync(BuvidSpiUrl, ct).ConfigureAwait(false);
+            using var document = await GetJsonAsync(BuvidSpiUrl, effectiveCookie, ct).ConfigureAwait(false);
             var root = document.RootElement;
             if (JsonRead.Int(root, "code") != 0)
             {
@@ -598,7 +707,7 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
         }
     }
 
-    private async Task<JsonDocument> GetJsonAsync(string url, CancellationToken ct)
+    private async Task<JsonDocument> GetJsonAsync(string url, string? cookie, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("User-Agent", PlatformDefaults.UserAgent);
@@ -610,9 +719,9 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
             // 直播接口的风控会校验来源页；与 Web 端保持一致。
             request.Headers.TryAddWithoutValidation("Origin", PlatformDefaults.BilibiliLiveBase);
         }
-        if (_cookie is not null)
+        if (cookie is not null)
         {
-            request.Headers.TryAddWithoutValidation("Cookie", _cookie);
+            request.Headers.TryAddWithoutValidation("Cookie", cookie);
         }
 
         using var response = await _http
@@ -693,4 +802,5 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
 
     private readonly record struct DanmuServerInfo(Uri WebSocketUri, string Token);
 
+    private readonly record struct NavSessionInfo(string MixinKey, bool IsAuthenticated, long Uid);
 }

@@ -180,6 +180,43 @@ public sealed class TwitchProviderAdFreeTests
         Assert.Null(runner.LastUrl);
     }
 
+    [Fact]
+    public async Task GetRoomStatus_ExpiredAuthTokenReturns401_FallsBackToAnonymousGqlWithoutYtDlp()
+    {
+        var tokenAuthHeaders = new List<string?>();
+        var metaAuthHeaders = new List<string?>();
+        var handler = new TestHttpMessageHandler(request =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                var auth = HeaderValue(request, "Authorization");
+                var body = request.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                var isToken = body.Contains("PlaybackAccessToken", StringComparison.Ordinal);
+                (isToken ? tokenAuthHeaders : metaAuthHeaders).Add(auth);
+
+                if (auth is not null)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                }
+
+                return Json(isToken ? AccessTokenJson : ChannelMetaJson);
+            }
+
+            return Playlist(MasterPlaylist);
+        });
+        var runner = CreateRunner();
+        var provider = new TwitchProvider(runner, CreateClient(handler));
+
+        var status = await provider.GetRoomStatusAsync("eslcs", "auth-token=expired-oauth");
+
+        Assert.True(status.IsLive);
+        Assert.Equal("ESL 直播", status.Title);
+        Assert.Equal("ESLCS", status.AnchorName);
+        Assert.Null(runner.LastUrl);
+        Assert.Equal(new string?[] { "OAuth expired-oauth", null }, tokenAuthHeaders);
+        Assert.Equal(new string?[] { "OAuth expired-oauth", null }, metaAuthHeaders);
+    }
+
     private const string LiveJson = """
         {
           "title": "ESLCS 直播",

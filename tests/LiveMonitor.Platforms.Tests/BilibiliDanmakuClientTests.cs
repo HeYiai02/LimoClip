@@ -456,6 +456,94 @@ public sealed class BilibiliDanmakuClientTests
         Assert.Throws<ArgumentException>(() => new BilibiliDanmakuClient("0", null, http));
     }
 
+    [Fact]
+    public async Task ConnectAsync_ExpiredCookieWhenNavNotLoggedIn_DegradesToGuestIdentity()
+    {
+        var socket = new FakeBilibiliWebSocketConnection();
+        socket.RespondToSend = packet => IsOperation(packet, BilibiliPacketParser.OpClientAuth)
+            ? AuthReply(0)
+            : null;
+
+        // 模拟真实过期场景：Cookie 中仍残留 DedeUserID 与 SESSDATA，但 /nav 返回 code=-101 / isLogin=false。
+        const string expiredCookie = "DedeUserID=42; SESSDATA=expired-session";
+        using var handler = new ConfiguredHandler(
+            navJson: """
+                {"code":-101,"message":"账号未登录","data":{"isLogin":false,"wbi_img":{
+                    "img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}
+                """);
+        using var http = new HttpClient(handler);
+        await using var client = CreateClient(http, socket, cookie: expiredCookie);
+
+        await client.ConnectAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        var auth = await socket.AuthorizationSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var json = Encoding.UTF8.GetString(auth, BilibiliPacketParser.HeaderSize, auth.Length - BilibiliPacketParser.HeaderSize);
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal(0, document.RootElement.GetProperty("uid").GetInt64());
+        Assert.Equal("spi-buvid-3", document.RootElement.GetProperty("buvid").GetString());
+
+        var danmuInfoRequest = Assert.Single(handler.Requests
+            .Where(request => request.RequestUri!.AbsolutePath.Contains("getDanmuInfo", StringComparison.Ordinal))
+            .ToArray());
+        Assert.False(danmuInfoRequest.Headers.Contains("Cookie"), "Cookie 已过期降级游客态后，getDanmuInfo 不应继续携带失效 Cookie。");
+    }
+
+    [Fact]
+    public async Task ConnectAsync_HandshakeFailsWithCookie_FallsBackToGuestAndSucceeds()
+    {
+        var attempt = 0;
+        var sockets = new List<FakeBilibiliWebSocketConnection>();
+        FakeBilibiliWebSocketConnection CreateSocket()
+        {
+            var current = Interlocked.Increment(ref attempt);
+            var socket = new FakeBilibiliWebSocketConnection();
+            socket.RespondToSend = packet =>
+            {
+                if (!IsOperation(packet, BilibiliPacketParser.OpClientAuth))
+                {
+                    return null;
+                }
+
+                // 第一次携带登录 uid 时模拟服务端直接断开（如登录态中途被吊销/token 与 uid 不匹配）。
+                if (current == 1)
+                {
+                    socket.CloseFromPeer();
+                    return null;
+                }
+
+                return AuthReply(0);
+            };
+            sockets.Add(socket);
+            return socket;
+        }
+
+        // 模拟 /nav 返回已登录，但弹幕服务器在认证阶段直接掐断连接。
+        const string loggedInNavJson = """
+            {"code":0,"message":"0","data":{"isLogin":true,"mid":42,"wbi_img":{
+                "img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                "sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}
+            """;
+        using var handler = new ConfiguredHandler(navJson: loggedInNavJson);
+        using var http = new HttpClient(handler);
+        await using var client = new BilibiliDanmakuClient(
+            RoomId,
+            "DedeUserID=42; SESSDATA=revoked",
+            http,
+            CreateSocket,
+            InfiniteDelay,
+            () => FixedTime);
+
+        await client.ConnectAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(2, sockets.Count);
+        var secondAuth = await sockets[1].AuthorizationSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var json = Encoding.UTF8.GetString(secondAuth, BilibiliPacketParser.HeaderSize, secondAuth.Length - BilibiliPacketParser.HeaderSize);
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal(0, document.RootElement.GetProperty("uid").GetInt64());
+        Assert.Equal(1, sockets[0].DisposeCount);
+    }
+
     private static BilibiliDanmakuClient CreateClient(
         HttpClient http,
         FakeBilibiliWebSocketConnection socket,
@@ -523,8 +611,14 @@ public sealed class BilibiliDanmakuClientTests
     /// <summary>nav（WBI 密钥）/ getDanmuInfo / finger spi 三个接口的可配置假 HTTP 处理器。</summary>
     private sealed class ConfiguredHandler : HttpMessageHandler
     {
-        private const string DefaultNavJson = """
+        private const string DefaultGuestNavJson = """
             {"code":-101,"message":"账号未登录","data":{"isLogin":false,"wbi_img":{
+                "img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                "sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}
+            """;
+
+        private const string DefaultLoggedInNavJson = """
+            {"code":0,"message":"0","data":{"isLogin":true,"mid":42,"wbi_img":{
                 "img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
                 "sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}
             """;
@@ -533,7 +627,7 @@ public sealed class BilibiliDanmakuClientTests
         private readonly HttpStatusCode _danmuInfoStatusCode;
         private readonly string _spiJson;
         private readonly HttpStatusCode _spiStatusCode;
-        private readonly string _navJson;
+        private readonly string? _navJson;
         private readonly HttpStatusCode _navStatusCode;
         private readonly List<HttpRequestMessage> _requests = new();
 
@@ -552,7 +646,7 @@ public sealed class BilibiliDanmakuClientTests
             _danmuInfoStatusCode = danmuInfoStatusCode;
             _spiJson = spiJson ?? """{"code":0,"data":{"b_3":"spi-buvid-3"}}""";
             _spiStatusCode = spiStatusCode;
-            _navJson = navJson ?? DefaultNavJson;
+            _navJson = navJson;
             _navStatusCode = navStatusCode;
         }
 
@@ -577,8 +671,9 @@ public sealed class BilibiliDanmakuClientTests
             }
 
             var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            var navJson = _navJson ?? (request.Headers.Contains("Cookie") ? DefaultLoggedInNavJson : DefaultGuestNavJson);
             var response = path.Contains("web-interface/nav", StringComparison.Ordinal)
-                ? TestHttpMessageHandler.Json(_navJson, _navStatusCode)
+                ? TestHttpMessageHandler.Json(navJson, _navStatusCode)
                 : path.Contains("getDanmuInfo", StringComparison.Ordinal)
                     ? TestHttpMessageHandler.Json(_danmuInfoJson, _danmuInfoStatusCode)
                     : path.Contains("finger/spi", StringComparison.Ordinal)

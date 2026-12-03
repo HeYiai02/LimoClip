@@ -108,14 +108,17 @@ public sealed class YouTubeDanmakuClient : IDanmakuClient
 
         try
         {
-            var videoId = await ResolveVideoIdAsync(ct).ConfigureAwait(false);
-            var bootstrap = await FetchBootstrapAsync(videoId, ct).ConfigureAwait(false);
+            var effectiveCookie = _cookie;
+            var (videoId, cookieAfterResolve) = await ResolveVideoIdAsync(effectiveCookie, ct).ConfigureAwait(false);
+            effectiveCookie = cookieAfterResolve;
+            var (bootstrap, cookieAfterBootstrap) = await FetchBootstrapAsync(videoId, effectiveCookie, ct).ConfigureAwait(false);
+            effectiveCookie = cookieAfterBootstrap;
 
             lock (_sync)
             {
                 ThrowIfDisposed();
                 _lifeCts = new CancellationTokenSource();
-                _pumpTask = Task.Run(() => PumpAsync(bootstrap, _lifeCts.Token), CancellationToken.None);
+                _pumpTask = Task.Run(() => PumpAsync(bootstrap, effectiveCookie, _lifeCts.Token), CancellationToken.None);
                 _connected = true;
             }
         }
@@ -188,27 +191,28 @@ public sealed class YouTubeDanmakuClient : IDanmakuClient
         }
     }
 
-    private async Task<string> ResolveVideoIdAsync(CancellationToken ct)
+    private async Task<(string VideoId, string? EffectiveCookie)> ResolveVideoIdAsync(
+        string? cookie,
+        CancellationToken ct)
     {
         if (YouTubeUrlParser.IsVideoId(_roomId))
         {
-            return _roomId;
+            return (_roomId, cookie);
         }
 
         var runner = _runner ?? new CliWrapYtDlpRunner(ToolLocator.ResolveYtDlpPath());
-        YtDlpResult result;
-        try
+        var result = await RunYtDlpJsonAsync(runner, cookie, ct).ConfigureAwait(false);
+        var effectiveCookie = cookie;
+
+        if (result.ExitCode != 0 && effectiveCookie is not null)
         {
-            result = await runner.RunJsonAsync(YouTubeUrlParser.BuildLiveUrl(_roomId), _cookie, ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            throw new InvalidOperationException(
-                $"解析 YouTube 直播 {_roomId} 的视频 ID 失败：{ex.Message}", ex);
+            // 登录 Cookie 过期导致 yt-dlp 解析失败时，降级匿名重试一次。
+            var anonymousResult = await RunYtDlpJsonAsync(runner, cookie: null, ct).ConfigureAwait(false);
+            if (anonymousResult.ExitCode == 0)
+            {
+                result = anonymousResult;
+                effectiveCookie = null;
+            }
         }
 
         if (result.ExitCode != 0)
@@ -230,18 +234,67 @@ public sealed class YouTubeDanmakuClient : IDanmakuClient
             throw new InvalidOperationException($"未能从 yt-dlp 结果中识别 YouTube 视频 ID：{_roomId}");
         }
 
-        return videoId;
+        return (videoId, effectiveCookie);
     }
 
-    private async Task<YouTubeChatParser.ChatBootstrap> FetchBootstrapAsync(string videoId, CancellationToken ct)
+    private async Task<YtDlpResult> RunYtDlpJsonAsync(IYtDlpRunner runner, string? cookie, CancellationToken ct)
+    {
+        try
+        {
+            return await runner.RunJsonAsync(YouTubeUrlParser.BuildLiveUrl(_roomId), cookie, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"解析 YouTube 直播 {_roomId} 的视频 ID 失败：{ex.Message}", ex);
+        }
+    }
+
+    private async Task<(YouTubeChatParser.ChatBootstrap Bootstrap, string? EffectiveCookie)> FetchBootstrapAsync(
+        string videoId,
+        string? cookie,
+        CancellationToken ct)
+    {
+        try
+        {
+            var bootstrap = await FetchBootstrapOnceAsync(videoId, cookie, ct).ConfigureAwait(false);
+            return (bootstrap, cookie);
+        }
+        catch (InvalidOperationException ex) when (cookie is not null && !ct.IsCancellationRequested)
+        {
+            // Cookie 过期/被拒（401/403 或重定向登录页导致找不到聊天室 bootstrap）时，降级匿名重试一次。
+            try
+            {
+                var bootstrap = await FetchBootstrapOnceAsync(videoId, cookie: null, ct).ConfigureAwait(false);
+                return (bootstrap, null);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                throw ex;
+            }
+        }
+    }
+
+    private async Task<YouTubeChatParser.ChatBootstrap> FetchBootstrapOnceAsync(
+        string videoId,
+        string? cookie,
+        CancellationToken ct)
     {
         var url = $"https://www.youtube.com/watch?v={Uri.EscapeDataString(videoId)}&hl=en";
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("User-Agent", PlatformDefaults.UserAgent);
         request.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
-        if (_cookie is not null)
+        if (cookie is not null)
         {
-            request.Headers.TryAddWithoutValidation("Cookie", _cookie);
+            request.Headers.TryAddWithoutValidation("Cookie", cookie);
         }
 
         string html;
@@ -279,7 +332,10 @@ public sealed class YouTubeDanmakuClient : IDanmakuClient
         return bootstrap;
     }
 
-    private async Task PumpAsync(YouTubeChatParser.ChatBootstrap bootstrap, CancellationToken ct)
+    private async Task PumpAsync(
+        YouTubeChatParser.ChatBootstrap bootstrap,
+        string? effectiveCookie,
+        CancellationToken ct)
     {
         var continuation = bootstrap.Continuation;
         try
@@ -289,7 +345,12 @@ public sealed class YouTubeDanmakuClient : IDanmakuClient
                 YouTubeChatParser.ChatPage page;
                 try
                 {
-                    var json = await RequestChatAsync(bootstrap.ApiKey, bootstrap.ClientVersion, continuation, ct).ConfigureAwait(false);
+                    var json = await RequestChatAsync(
+                        bootstrap.ApiKey,
+                        bootstrap.ClientVersion,
+                        continuation,
+                        effectiveCookie,
+                        ct).ConfigureAwait(false);
                     page = YouTubeChatParser.ParseChatResponse(json, _roomId, Platform, _clock());
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -351,6 +412,7 @@ public sealed class YouTubeDanmakuClient : IDanmakuClient
         string apiKey,
         string clientVersion,
         string continuation,
+        string? effectiveCookie,
         CancellationToken ct)
     {
         var url = $"{YouTubeChatParser.ChatEndpoint}?key={Uri.EscapeDataString(apiKey)}";
@@ -361,9 +423,9 @@ public sealed class YouTubeDanmakuClient : IDanmakuClient
         request.Headers.TryAddWithoutValidation("Referer", $"https://www.youtube.com/watch?v={(YouTubeUrlParser.IsVideoId(_roomId) ? _roomId : string.Empty)}");
         request.Headers.TryAddWithoutValidation("X-YouTube-Client-Name", "1");
         request.Headers.TryAddWithoutValidation("X-YouTube-Client-Version", clientVersion);
-        if (_cookie is not null)
+        if (effectiveCookie is not null)
         {
-            request.Headers.TryAddWithoutValidation("Cookie", _cookie);
+            request.Headers.TryAddWithoutValidation("Cookie", effectiveCookie);
         }
 
         request.Content = new StringContent(

@@ -100,6 +100,30 @@ public sealed class DouyuApiClient : IDisposable
 
     private async Task<StreamQuality?> GetStreamQualityAsync(string roomId, string? cookie, CancellationToken ct)
     {
+        try
+        {
+            return await RequestStreamQualityOnceAsync(roomId, cookie, ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex) when (cookie is not null && !ct.IsCancellationRequested)
+        {
+            // 登录 Cookie 过期导致 getH5Play 报错时，去掉 Cookie 降级匿名拉流重试一次。
+            try
+            {
+                return await RequestStreamQualityOnceAsync(roomId, cookie: null, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                throw ex;
+            }
+        }
+    }
+
+    private async Task<StreamQuality?> RequestStreamQualityOnceAsync(string roomId, string? cookie, CancellationToken ct)
+    {
         var signature = await _signProvider(roomId, ct);
         var form = new Dictionary<string, string>(signature, StringComparer.Ordinal)
         {

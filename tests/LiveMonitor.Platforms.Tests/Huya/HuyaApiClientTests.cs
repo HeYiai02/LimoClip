@@ -1,3 +1,4 @@
+using System.Net;
 using LiveMonitor.Plugins.Huya;
 using Xunit;
 
@@ -135,5 +136,28 @@ public sealed class HuyaApiClientTests
         var error = await Assert.ThrowsAsync<InvalidOperationException>(
             () => api.GetRoomAsync("nobody", CancellationToken.None));
         Assert.Contains("数字房间号", error.Message);
+    }
+
+    [Fact]
+    public async Task GetRoomAsync_WithExpiredCookieReturns401_FallsBackToAnonymous()
+    {
+        var requests = new List<HttpRequestMessage>();
+        using var api = new HuyaApiClient(HuyaTestData.CreateHttpClient(request =>
+        {
+            requests.Add(request);
+            if (request.Headers.Contains("Cookie"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            return HuyaTestData.Json(HuyaTestData.LiveJson);
+        }));
+
+        var snapshot = await api.GetRoomAsync("660000", "yyuid=123; udb_passport=expired", CancellationToken.None);
+
+        Assert.True(snapshot.IsLive);
+        Assert.Equal(2, requests.Count);
+        Assert.True(requests[0].Headers.Contains("Cookie"));
+        Assert.False(requests[1].Headers.Contains("Cookie"));
     }
 }

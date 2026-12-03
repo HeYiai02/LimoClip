@@ -99,24 +99,38 @@ public sealed class DouyinDanmakuClient : IDanmakuClient
 
             await _signer.PrepareAsync(cancellationToken).ConfigureAwait(false);
 
-            var userUniqueId = GenerateRandomDigits(16);
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var url = BuildWebSocketUrl(snapshot.RoomId, userUniqueId, now);
-            var signature = _signer.Sign(url);
-            url += "&signature=" + Uri.EscapeDataString(signature);
+            var anonymousCookieHeader = DouyinApiClient.BuildCookieHeader(null, _ttwid ?? string.Empty);
+            var alreadyDegradedToAnonymous = _authCookie is not null
+                && snapshot.Qualities.Count > 0
+                && snapshot.Qualities[0].RequiredHeaders.TryGetValue("Cookie", out var effectiveHeader)
+                && string.Equals(effectiveHeader, anonymousCookieHeader, StringComparison.Ordinal);
+            var primaryCookieHeader = alreadyDegradedToAnonymous ? anonymousCookieHeader : BuildCookieHeader();
 
-            connection = _connectionFactory();
-            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            try
             {
-                ["User-Agent"] = WebSocketUserAgent,
-                ["Referer"] = "https://live.douyin.com/",
-                ["Origin"] = "https://live.douyin.com",
-                ["Cookie"] = BuildCookieHeader(),
-            };
-
-            using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
-            connectTimeout.CancelAfter(TimeSpan.FromSeconds(15));
-            await connection.ConnectAsync(new Uri(url), headers, connectTimeout.Token).ConfigureAwait(false);
+                connection = await OpenWebSocketAsync(snapshot.RoomId, primaryCookieHeader, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (WebSocketException wsEx) when (_authCookie is not null
+                                                  && !alreadyDegradedToAnonymous
+                                                  && !cancellationToken.IsCancellationRequested
+                                                  && !_lifetime.IsCancellationRequested)
+            {
+                // 登录 Cookie 过期导致 WebSocket 握手被风控拒绝时，改用纯匿名 ttwid 重新签名建连一次。
+                try
+                {
+                    connection = await OpenWebSocketAsync(snapshot.RoomId, anonymousCookieHeader, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || _lifetime.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    throw wsEx;
+                }
+            }
 
             _connection = connection;
             connection = null; // 所有权已交给实例，失败路径不再释放。
@@ -138,6 +152,40 @@ public sealed class DouyinDanmakuClient : IDanmakuClient
             await DisposePendingConnectionAsync(connection).ConfigureAwait(false);
             Interlocked.Exchange(ref _state, 0);
             throw new InvalidOperationException(BuildConnectErrorMessage(ex), ex);
+        }
+    }
+
+    private async Task<IDouyinWebSocketConnection> OpenWebSocketAsync(
+        string roomId,
+        string cookieHeader,
+        CancellationToken cancellationToken)
+    {
+        var userUniqueId = GenerateRandomDigits(16);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var url = BuildWebSocketUrl(roomId, userUniqueId, now);
+        var signature = _signer.Sign(url);
+        url += "&signature=" + Uri.EscapeDataString(signature);
+
+        var connection = _connectionFactory();
+        try
+        {
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["User-Agent"] = WebSocketUserAgent,
+                ["Referer"] = "https://live.douyin.com/",
+                ["Origin"] = "https://live.douyin.com",
+                ["Cookie"] = cookieHeader,
+            };
+
+            using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+            connectTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+            await connection.ConnectAsync(new Uri(url), headers, connectTimeout.Token).ConfigureAwait(false);
+            return connection;
+        }
+        catch
+        {
+            await DisposePendingConnectionAsync(connection).ConfigureAwait(false);
+            throw;
         }
     }
 

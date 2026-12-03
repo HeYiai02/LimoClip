@@ -68,7 +68,12 @@ public sealed class DouyinApiClient : IDisposable
     public async Task<string> GetTtwidAsync(CancellationToken ct = default)
     {
         if (!string.IsNullOrEmpty(_ttwid)) return _ttwid;
+        return await RefreshTtwidAsync(ct).ConfigureAwait(false);
+    }
 
+    /// <summary>强制从首页重新拉取新的匿名 ttwid（登录 Cookie 失效回退匿名时使用）。</summary>
+    private async Task<string> RefreshTtwidAsync(CancellationToken ct)
+    {
         using var request = new HttpRequestMessage(HttpMethod.Get, HomeUrl);
         request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
         request.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9");
@@ -89,7 +94,8 @@ public sealed class DouyinApiClient : IDisposable
 
     /// <summary>
     /// 查询直播间状态与清晰度列表；<paramref name="cookie"/> 为该平台登录 Cookie。
-    /// 抖音匿名态只能拿到部分清晰度且更容易触发风控，登录态下会把用户 Cookie 与匿名 ttwid 合并后一起发送。
+    /// 抖音匿名态只能拿到部分清晰度且更容易触发风控，登录态下会把用户 Cookie 与匿名 ttwid 合并后一起发送；
+    /// 若登录 Cookie 过期导致风控/拒绝，自动丢弃旧 Cookie 并使用全新匿名 ttwid 降级重试一次。
     /// </summary>
     public async Task<DouyinRoomSnapshot> GetRoomAsync(string roomIdOrLink, string? cookie, CancellationToken ct = default)
     {
@@ -102,7 +108,52 @@ public sealed class DouyinApiClient : IDisposable
         if (!DouyinUrlParser.IsRoomNumber(webRid))
             throw new ArgumentException($"无法识别的抖音直播间号：{roomIdOrLink}", nameof(roomIdOrLink));
 
+        var normalizedCookie = NormalizeCookie(cookie);
         var ttwid = await GetTtwidAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await FetchEnterAsync(webRid, normalizedCookie, ttwid, ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex) when (normalizedCookie is not null
+                                                   && !ct.IsCancellationRequested
+                                                   && !ex.Message.Contains("不存在或已关闭", StringComparison.Ordinal))
+        {
+            // 登录 Cookie 过期（其中通常还携带旧 ttwid）易触发 enter 风控拒绝；改用全新匿名 ttwid 回退一次。
+            string freshTtwid;
+            try
+            {
+                freshTtwid = await RefreshTtwidAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                freshTtwid = ttwid;
+            }
+
+            try
+            {
+                return await FetchEnterAsync(webRid, cookie: null, freshTtwid, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                throw ex;
+            }
+        }
+    }
+
+    private async Task<DouyinRoomSnapshot> FetchEnterAsync(
+        string webRid,
+        string? cookie,
+        string ttwid,
+        CancellationToken ct)
+    {
         var cookieHeader = BuildCookieHeader(cookie, ttwid);
         using var request = new HttpRequestMessage(HttpMethod.Get, BuildEnterUrl(webRid));
         request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);

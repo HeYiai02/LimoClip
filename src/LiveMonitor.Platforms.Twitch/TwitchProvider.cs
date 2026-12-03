@@ -349,6 +349,12 @@ public sealed class TwitchProvider : IPlatformProvider
             "application/json");
 
         using var response = await _httpClient!.SendAsync(request, ct).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Unauthorized && !string.IsNullOrWhiteSpace(authToken))
+        {
+            // auth-token 过期/失效时 GQL 返回 401；自动去掉失效 OAuth 头以匿名重试一次，避免跌落到 yt-dlp。
+            return await RequestPlaybackAccessTokenAsync(channel, authToken: null, ct).ConfigureAwait(false);
+        }
+
         if (!response.IsSuccessStatusCode)
         {
             return null;
@@ -399,14 +405,21 @@ public sealed class TwitchProvider : IPlatformProvider
                 query = "query($login:String!){user(login:$login){displayName stream{title}}}",
                 variables = new { login = channel }
             };
+            var authToken = TwitchProviderParsing.ExtractAuthToken(cookie);
             using var request = new HttpRequestMessage(HttpMethod.Post, GqlEndpoint);
-            AddGqlHeaders(request, TwitchProviderParsing.ExtractAuthToken(cookie));
+            AddGqlHeaders(request, authToken);
             request.Content = new StringContent(
                 JsonSerializer.Serialize(payload),
                 Encoding.UTF8,
                 "application/json");
 
             using var response = await _httpClient!.SendAsync(request, ct).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.Unauthorized && !string.IsNullOrWhiteSpace(authToken))
+            {
+                // auth-token 过期时去掉 OAuth 头以匿名重试，保留频道标题与主播名。
+                return await QueryChannelMetaAsync(channel, cookie: null, ct).ConfigureAwait(false);
+            }
+
             if (!response.IsSuccessStatusCode)
             {
                 return (null, null);

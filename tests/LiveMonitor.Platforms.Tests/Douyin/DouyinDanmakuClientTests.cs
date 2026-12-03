@@ -206,6 +206,84 @@ public sealed class DouyinDanmakuClientTests
         Assert.Equal(1, connection.DisposeCount);
     }
 
+    [Fact]
+    public async Task ConnectAsync_WebSocketRejectedWithCookie_FallsBackToAnonymousTtwid()
+    {
+        var scriptPath = DouyinTestData.CreateStubSignScript();
+        var handler = new DouyinTestData.StubHandler(request =>
+            request.RequestUri!.AbsolutePath == "/"
+                ? DouyinTestData.HomepageResponse("fresh-ttwid")
+                : DouyinTestData.JsonResponse(DouyinTestData.LiveJson));
+        using var http = DouyinTestData.CreateHttpClient(handler);
+        using var api = new DouyinApiClient(http);
+        using var signer = new DouyinSigner(scriptPath: scriptPath, cacheDirectory: Path.GetDirectoryName(scriptPath)!);
+
+        var seenCookies = new List<string>();
+        var connections = new List<CookieCheckingConnection>();
+        await using var client = new DouyinDanmakuClient(
+            "141601416352",
+            "sessionid=expired; ttwid=stale-ttwid",
+            null,
+            api,
+            signer,
+            () =>
+            {
+                var conn = new CookieCheckingConnection(seenCookies);
+                connections.Add(conn);
+                return conn;
+            });
+
+        await client.ConnectAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await client.DisconnectAsync();
+
+        Assert.Equal(2, seenCookies.Count);
+        Assert.Contains("sessionid=expired", seenCookies[0], StringComparison.Ordinal);
+        Assert.Equal("ttwid=fresh-ttwid", seenCookies[1]);
+        Assert.Equal(1, connections[0].DisposeCount);
+    }
+
+    private sealed class CookieCheckingConnection : IDouyinWebSocketConnection
+    {
+        private readonly List<string> _seenCookies;
+        private int _disposeCount;
+
+        public CookieCheckingConnection(List<string> seenCookies) => _seenCookies = seenCookies;
+
+        public int DisposeCount => Volatile.Read(ref _disposeCount);
+
+        public WebSocketState State { get; private set; } = WebSocketState.None;
+
+        public Task ConnectAsync(Uri uri, IReadOnlyDictionary<string, string> headers, CancellationToken ct)
+        {
+            var cookie = headers.TryGetValue("Cookie", out var value) ? value : string.Empty;
+            _seenCookies.Add(cookie);
+            if (cookie.Contains("sessionid=expired", StringComparison.Ordinal))
+            {
+                throw new WebSocketException("simulated 403 rejected expired cookie");
+            }
+
+            State = WebSocketState.Open;
+            return Task.CompletedTask;
+        }
+
+        public Task SendAsync(ReadOnlyMemory<byte> payload, CancellationToken ct) => Task.CompletedTask;
+
+        public async Task<byte[]?> ReceiveMessageAsync(CancellationToken ct)
+        {
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+            return null;
+        }
+
+        public void Abort() => State = WebSocketState.Aborted;
+
+        public ValueTask DisposeAsync()
+        {
+            Interlocked.Increment(ref _disposeCount);
+            State = WebSocketState.Closed;
+            return ValueTask.CompletedTask;
+        }
+    }
+
     private sealed class AbortedAfterConnectConnection : IDouyinWebSocketConnection
     {
         private int _abortCount;

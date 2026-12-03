@@ -112,6 +112,38 @@ public sealed class HuyaDanmakuClientTests
         Assert.Throws<ArgumentException>(() => new HuyaDanmakuClient("660000", authCookie: "a=1\r\nb=2"));
     }
 
+    [Fact]
+    public async Task ConnectAsync_WebSocketRejectedWithCookie_FallsBackToAnonymous()
+    {
+        using var http = HuyaTestData.CreateHttpClient(_ => HuyaTestData.Json(HuyaTestData.LiveJson));
+        var seenCookies = new List<string?>();
+        var fallbackSocket = new FakeWebSocket();
+        var client = new HuyaDanmakuClient("660000", authCookie: "yyuid=123; udb_passport=expired", httpClient: http)
+        {
+            SocketConnectorOverride = (cookie, _, _) =>
+            {
+                seenCookies.Add(cookie);
+                if (cookie is not null)
+                {
+                    throw new WebSocketException("simulated 403 rejected expired cookie");
+                }
+
+                return Task.FromResult<WebSocket>(fallbackSocket);
+            }
+        };
+
+        try
+        {
+            await client.ConnectAsync();
+            await WaitUntilAsync(() => fallbackSocket.Sent.Count > 0, TimeSpan.FromSeconds(5));
+            Assert.Equal(new string?[] { "yyuid=123; udb_passport=expired", null }, seenCookies);
+        }
+        finally
+        {
+            await client.DisposeAsync();
+        }
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;

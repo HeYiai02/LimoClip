@@ -68,6 +68,9 @@ public sealed class HuyaDanmakuClient : IDanmakuClient
 
     public event Action<Exception?>? Disconnected;
 
+    /// <summary>测试接缝：覆盖默认 ClientWebSocket 建连过程（接收本次使用的 Cookie 与 URI）。</summary>
+    internal Func<string?, Uri, CancellationToken, Task<WebSocket>>? SocketConnectorOverride { get; set; }
+
     public async Task ConnectAsync(CancellationToken ct = default)
     {
         if (Interlocked.Exchange(ref _connectState, 1) != 0)
@@ -96,16 +99,27 @@ public sealed class HuyaDanmakuClient : IDanmakuClient
             }
             else
             {
-                var client = new ClientWebSocket();
-                // 登录态 Cookie 一并带上：匿名也能收弹幕，带登录态可减少被风控降级的概率。
-                if (_cookie is not null)
-                {
-                    client.Options.SetRequestHeader("Cookie", _cookie);
-                }
-
                 var uri = new Uri(HuyaPacketParser.BuildSocketUrl(HuyaPacketParser.CreateGuid()));
-                await client.ConnectAsync(uri, ct).ConfigureAwait(false);
-                socket = client;
+                try
+                {
+                    socket = await ConnectSocketAsync(_cookie, uri, ct).ConfigureAwait(false);
+                }
+                catch (WebSocketException wsEx) when (_cookie is not null && !ct.IsCancellationRequested)
+                {
+                    // 过期 Cookie 导致 WebSocket 握手被拒时，自动去掉 Cookie 降级匿名重连一次。
+                    try
+                    {
+                        socket = await ConnectSocketAsync(cookie: null, uri, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        throw wsEx;
+                    }
+                }
             }
 
             _socket = socket;
@@ -247,6 +261,32 @@ public sealed class HuyaDanmakuClient : IDanmakuClient
         if (!_disconnectRequested && !ct.IsCancellationRequested)
         {
             Disconnected?.Invoke(error);
+        }
+    }
+
+    private async Task<WebSocket> ConnectSocketAsync(string? cookie, Uri uri, CancellationToken ct)
+    {
+        if (SocketConnectorOverride is { } connector)
+        {
+            return await connector(cookie, uri, ct).ConfigureAwait(false);
+        }
+
+        var client = new ClientWebSocket();
+        try
+        {
+            // 登录态 Cookie 一并带上：匿名也能收弹幕，带登录态可减少被风控降级的概率。
+            if (cookie is not null)
+            {
+                client.Options.SetRequestHeader("Cookie", cookie);
+            }
+
+            await client.ConnectAsync(uri, ct).ConfigureAwait(false);
+            return client;
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
         }
     }
 

@@ -172,4 +172,33 @@ public sealed class DouyuApiClientTests
         Assert.False(quality.RequiredHeaders.ContainsKey("Cookie"));
         Assert.All(handler.Requests, r => Assert.False(r.Headers.Contains("Cookie")));
     }
+
+    [Fact]
+    public async Task GetRoomAsync_WithExpiredCookieGetH5PlayError_FallsBackToAnonymous()
+    {
+        const string expiredCookie = "dy_auth=expired; acf_uid=42";
+        var handler = new TestHttpMessageHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath.Contains("betard", StringComparison.Ordinal))
+            {
+                return DouyuTestData.JsonResponse(DouyuTestData.BetardJson(true));
+            }
+
+            return request.Headers.Contains("Cookie")
+                ? DouyuTestData.JsonResponse(DouyuTestData.StreamJson(-5, "登录已过期"))
+                : DouyuTestData.JsonResponse(DouyuTestData.StreamJson());
+        });
+
+        using var client = CreateClient(handler);
+        var snapshot = await client.GetRoomAsync("9999", expiredCookie);
+
+        var quality = Assert.Single(snapshot.Qualities);
+        Assert.False(quality.RequiredHeaders.ContainsKey("Cookie"));
+        var playRequests = handler.Requests
+            .Where(r => r.RequestUri!.AbsolutePath.Contains("getH5Play", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(2, playRequests.Length);
+        Assert.True(playRequests[0].Headers.Contains("Cookie"));
+        Assert.False(playRequests[1].Headers.Contains("Cookie"));
+    }
 }

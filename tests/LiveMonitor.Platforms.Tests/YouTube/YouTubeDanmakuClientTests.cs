@@ -160,6 +160,57 @@ public sealed class YouTubeDanmakuClientTests
         Assert.Throws<ArgumentException>(() => new YouTubeDanmakuClient(VideoId, "SID=abc\r\nInjected: 1"));
     }
 
+    [Fact]
+    public async Task ConnectAsync_ExpiredCookieReturns403_FallsBackToAnonymousForBootstrapAndChat()
+    {
+        var seenCookies = new List<(string Method, string? Cookie)>();
+        var handler = new TestHttpMessageHandler(request =>
+        {
+            var cookie = request.Headers.TryGetValues("Cookie", out var values) ? values.FirstOrDefault() : null;
+            lock (seenCookies)
+            {
+                seenCookies.Add((request.Method.Method, cookie));
+            }
+
+            if (cookie is not null)
+            {
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+
+            if (request.Method == HttpMethod.Get)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(PageHtml, Encoding.UTF8, "text/html")
+                };
+            }
+
+            return TestHttpMessageHandler.Json(ChatJson, HttpStatusCode.OK);
+        });
+        using var httpClient = new HttpClient(handler);
+        await using var client = new YouTubeDanmakuClient(
+            VideoId,
+            "SID=expired; SAPISID=expired",
+            httpClient,
+            delay: static (_, ct) => Task.Delay(10, ct));
+
+        var received = new TaskCompletionSource<LiveMonitor.Core.Models.DanmakuMessage>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        client.MessageReceived += message => received.TrySetResult(message);
+
+        await client.ConnectAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        var message = await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal("hello world", message.Content);
+        lock (seenCookies)
+        {
+            Assert.Contains(seenCookies, entry => entry.Method == "GET" && entry.Cookie is not null);
+            Assert.Contains(seenCookies, entry => entry.Method == "GET" && entry.Cookie is null);
+            Assert.DoesNotContain(seenCookies, entry => entry.Method == "POST" && entry.Cookie is not null);
+            Assert.Contains(seenCookies, entry => entry.Method == "POST" && entry.Cookie is null);
+        }
+    }
+
     private static HttpClient CreateHttpClient(RequestRecorder recorder)
         => new(new RecordingHandler(recorder));
 
