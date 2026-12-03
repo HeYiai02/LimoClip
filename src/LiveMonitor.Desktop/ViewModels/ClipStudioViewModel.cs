@@ -974,12 +974,13 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
 
     public void SetInFromPosition()
     {
-        if (_duration <= TimeSpan.Zero)
+        var upperBound = ClipSelectionLogic.UpperBound(IsLiveSession, SafeClipDuration, _duration);
+        if (upperBound <= TimeSpan.Zero)
         {
             return;
         }
 
-        var inPoint = ClipSelectionLogic.InPointFromPosition(_position, _outPoint, _duration);
+        var inPoint = ClipSelectionLogic.InPointFromPosition(_position, _outPoint, upperBound);
 
         UpdateSelection(inPoint, _outPoint);
         RaiseTimelineChanged();
@@ -987,12 +988,13 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
 
     public void SetOutFromPosition()
     {
-        if (_duration <= TimeSpan.Zero)
+        var upperBound = ClipSelectionLogic.UpperBound(IsLiveSession, SafeClipDuration, _duration);
+        if (upperBound <= TimeSpan.Zero)
         {
             return;
         }
 
-        var outPoint = ClipSelectionLogic.OutPointFromPosition(_position, _inPoint, _duration);
+        var outPoint = ClipSelectionLogic.OutPointFromPosition(_position, _inPoint, upperBound);
 
         UpdateSelection(_inPoint, outPoint);
         RaiseTimelineChanged();
@@ -1001,7 +1003,8 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
     [RelayCommand]
     private void JumpToHighlight(ClipHighlightItemViewModel? item)
     {
-        if (item is null || _duration <= TimeSpan.Zero)
+        var upperBound = ClipSelectionLogic.UpperBound(IsLiveSession, SafeClipDuration, _duration);
+        if (item is null || upperBound <= TimeSpan.Zero)
         {
             return;
         }
@@ -1012,7 +1015,7 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
         }
 
         // 高能片段窗口（前 10s / 后 20s）由 ASR 子视图模型统一定义，跳转选区复用同一窗口。
-        var window = ClipSelectionLogic.HighlightWindow(item.Position, _duration, ClipAsrViewModel.HighlightLead, ClipAsrViewModel.HighlightTail);
+        var window = ClipSelectionLogic.HighlightWindow(item.Position, upperBound, ClipAsrViewModel.HighlightLead, ClipAsrViewModel.HighlightTail);
         UpdateSelection(window.InPoint, window.OutPoint);
         RaiseTimelineChanged();
         SeekTo(item.Position);
@@ -1176,6 +1179,15 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
             _owner.UpdateLiveClipProgress(latest);
             _owner.Duration = _owner.LiveRecordedDuration;
 
+            // 刚进入边录边剪时若因录制初期未形成安全缓冲导致出点停在 0，
+            // 首次同步使 SafeClipDuration 达到最小选区后自动展开为 [0, SafeClipDuration]。
+            if (_owner._outPoint == TimeSpan.Zero &&
+                _owner.SafeClipDuration >= ClipSelectionLogic.MinSelection)
+            {
+                _owner.UpdateSelection(TimeSpan.Zero, _owner.SafeClipDuration);
+                _owner.RaiseTimelineChanged();
+            }
+
             // 播放头不能停在安全区之外（导出/seek 都以安全截止为上限）。
             var maxPosition = _owner.SafeClipDuration > TimeSpan.Zero
                 ? _owner.SafeClipDuration
@@ -1298,9 +1310,20 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
             _owner.Duration = _owner.LiveRecordedDuration;
             _owner.VideoSubtitle = ClipStudioPresentationLogic.BuildLiveVideoSubtitle(session, liveInfo, metadata);
             _owner.Position = TimeSpan.Zero;
-            _owner.UpdateSelection(
-                TimeSpan.Zero,
-                _owner.SafeClipDuration > TimeSpan.Zero ? _owner.SafeClipDuration : _owner.LiveRecordedDuration);
+            if (_owner.Duration <= TimeSpan.Zero)
+            {
+                _owner._inPoint = TimeSpan.Zero;
+                _owner._outPoint = TimeSpan.Zero;
+                _owner.OnPropertyChanged(nameof(ClipStudioViewModel.InPoint));
+                _owner.OnPropertyChanged(nameof(ClipStudioViewModel.OutPoint));
+                _owner.RaiseSelectionChanged();
+            }
+            else
+            {
+                _owner.UpdateSelection(
+                    TimeSpan.Zero,
+                    _owner.SafeClipDuration > TimeSpan.Zero ? _owner.SafeClipDuration : _owner.LiveRecordedDuration);
+            }
             _owner.Highlights.Clear();
             _owner.HighlightMarkers = Array.Empty<ClipHighlightMarker>();
             _owner.Waveform = null;

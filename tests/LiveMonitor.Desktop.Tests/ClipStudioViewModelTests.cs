@@ -835,6 +835,117 @@ public sealed class ClipStudioViewModelTests
         }
     }
 
+    /// <summary>边录边剪：刚进入时因尚未形成安全区导致选区停在 0，首次同步具备可用安全区后应自动展开为 [0, SafeClipDuration]。</summary>
+    [Fact]
+    public async Task LiveSession_InitialZeroOutPoint_AutoExpandsSelectionOnFirstSafeSync()
+    {
+        var tempDirectory = CreateTempDirectory();
+        try
+        {
+            var partPath = Path.Combine(tempDirectory, "live.part001.mkv");
+            await File.WriteAllBytesAsync(partPath, Array.Empty<byte>());
+
+            var session = CreateLiveSession(partPath, out var liveInfo);
+            var monitor = new FakeLiveRecordingMonitor
+            {
+                Live = liveInfo with { RecordedDuration = TimeSpan.Zero }
+            };
+            var viewModel = CreateViewModel(FfmpegPathOrFallback(), live: monitor);
+            try
+            {
+                await viewModel.OpenSessionAsync(session);
+                Assert.True(viewModel.IsLiveSession);
+                Assert.Equal(TimeSpan.Zero, viewModel.SafeClipDuration);
+                Assert.Equal(TimeSpan.Zero, viewModel.InPoint);
+                Assert.Equal(TimeSpan.Zero, viewModel.OutPoint);
+
+                // 推进至 12s（SafeClipDuration = 7s >= MinSelection），首次同步应自动展开选区。
+                monitor.Live = liveInfo with { RecordedDuration = TimeSpan.FromSeconds(12) };
+                await viewModel.SyncLiveProgressCommand.ExecuteAsync(null);
+
+                Assert.Equal(TimeSpan.FromSeconds(7), viewModel.SafeClipDuration);
+                Assert.Equal(TimeSpan.Zero, viewModel.InPoint);
+                Assert.Equal(TimeSpan.FromSeconds(7), viewModel.OutPoint);
+
+                // 用户手动改选区后，后续进度同步不得覆盖用户的选区。
+                viewModel.UpdateSelection(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(4));
+                monitor.Live = liveInfo with { RecordedDuration = TimeSpan.FromSeconds(20) };
+                await viewModel.SyncLiveProgressCommand.ExecuteAsync(null);
+
+                Assert.Equal(TimeSpan.FromSeconds(1), viewModel.InPoint);
+                Assert.Equal(TimeSpan.FromSeconds(4), viewModel.OutPoint);
+            }
+            finally
+            {
+                viewModel.Dispose();
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDirectory);
+        }
+    }
+
+    /// <summary>边录边剪：快捷设入/出点与高能跳转均按 SafeClipDuration 作为上界，不越过安全缓冲线。</summary>
+    [Fact]
+    public async Task LiveSession_QuickPointAndHighlightJump_UseSafeClipUpperBound()
+    {
+        var tempDirectory = CreateTempDirectory();
+        try
+        {
+            var partPath = Path.Combine(tempDirectory, "live.part001.mkv");
+            await File.WriteAllBytesAsync(partPath, Array.Empty<byte>());
+
+            var session = CreateLiveSession(partPath, out var liveInfo);
+            var monitor = new FakeLiveRecordingMonitor
+            {
+                Live = liveInfo with { RecordedDuration = TimeSpan.FromSeconds(12) }
+            };
+            var highlights = new FakeHighlightEventRepository
+            {
+                Events =
+                {
+                    new HighlightEvent(PlatformType.Bilibili, "room-1", DateTimeOffset.UtcNow, 15.0, 3.0, "弹幕突增")
+                    {
+                        RecordingSessionId = session.Id,
+                        RecordingOffsetMs = 10_000,
+                    }
+                }
+            };
+            var viewModel = CreateViewModel(FfmpegPathOrFallback(), highlights: highlights, live: monitor);
+            try
+            {
+                await viewModel.OpenSessionAsync(session);
+                Assert.Equal(TimeSpan.FromSeconds(7), viewModel.SafeClipDuration);
+
+                // 模拟播放器回报位置落在安全缓冲尾部（10s > SafeClipDuration 7s）。
+                viewModel.UpdateSelection(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(4));
+                viewModel.OnPlayerPositionChanged(TimeSpan.FromSeconds(10));
+                viewModel.SetOutFromPosition();
+                Assert.Equal(TimeSpan.FromSeconds(7), viewModel.OutPoint);
+
+                viewModel.OnPlayerPositionChanged(TimeSpan.FromSeconds(10));
+                viewModel.SetInFromPosition();
+                Assert.Equal(TimeSpan.FromSeconds(7) - ClipSelectionLogic.MinSelection, viewModel.InPoint);
+                Assert.Equal(TimeSpan.FromSeconds(7), viewModel.OutPoint);
+
+                // 高能跳转时窗口上界与播放头也应钳制在 SafeClipDuration 内。
+                var marker = Assert.Single(viewModel.Highlights);
+                viewModel.JumpToHighlightCommand.Execute(marker);
+                Assert.True(viewModel.OutPoint <= viewModel.SafeClipDuration);
+                Assert.True(viewModel.Position <= viewModel.SafeClipDuration);
+            }
+            finally
+            {
+                viewModel.Dispose();
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDirectory);
+        }
+    }
+
     /// <summary>边录边剪：录制结束后平滑切到最终文件的离线剪辑模式。</summary>
     [Fact]
     public async Task OnLiveSessionCompleted_SwitchesToOfflineMode()
