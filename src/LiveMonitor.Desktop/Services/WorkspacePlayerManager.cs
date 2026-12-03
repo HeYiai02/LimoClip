@@ -66,6 +66,12 @@ public sealed class WorkspacePlayerManager : IDisposable
         _dropTimer.Start();
     }
 
+    /// <summary>
+    /// 工作区窗格播放器进入 Playing 状态时的通知：
+    /// 供主窗口在焦点全屏期间对重连/复检后新起播的后台窗格补做静音与暂停，防止后台解码抢占 GPU。
+    /// </summary>
+    internal Action<RoomTileViewModel, IWorkspacePlayer>? PlayerBecamePlaying { get; set; }
+
     /// <summary>取得（必要时创建）窗格对应的播放器句柄；句柄的实现类型由创建工厂决定。</summary>
     public IWorkspacePlayer EnsurePlayer(RoomTileViewModel tile)
     {
@@ -156,6 +162,7 @@ public sealed class WorkspacePlayerManager : IDisposable
 
                 CancelRetryDelay(tile.PaneId);
                 CancelOfflinePoll(tile.PaneId);
+                NotifyPlayerBecamePlaying(tile, player);
             }
 
             OnPlayerStateChanged(tile, player);
@@ -257,6 +264,11 @@ public sealed class WorkspacePlayerManager : IDisposable
 
             player.SetCompactMode(_adaptiveCompact);
             await player.PlayAsync(quality, cts.Token);
+            if (!_disposed && player.State == PlayerState.Playing)
+            {
+                NotifyPlayerBecamePlaying(tile, player);
+            }
+
             // 起播时窗格可能还没完成布局（Bounds.Height=0），按 720P 起播；
             // 起播后拿到真实高度再纠正一次，单路/大窗才能升到原画。
             await ApplyQualityAsync(tile, player);
@@ -1056,6 +1068,28 @@ public sealed class WorkspacePlayerManager : IDisposable
                 cts.Dispose();
             }
         }
+    }
+
+    private void NotifyPlayerBecamePlaying(RoomTileViewModel tile, IWorkspacePlayer player)
+    {
+        if (_disposed || PlayerBecamePlaying is not { } handler)
+        {
+            return;
+        }
+
+        if (player is MpvPlayerView && !Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!_disposed && player.State == PlayerState.Playing)
+                {
+                    handler(tile, player);
+                }
+            });
+            return;
+        }
+
+        handler(tile, player);
     }
 
     private static void OnPlayerStateChanged(RoomTileViewModel tile, IWorkspacePlayer player)

@@ -60,6 +60,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     private readonly HashSet<RoomTileViewModel> _wiredTiles = new(ReferenceEqualityComparer.Instance);
     private RoomTileViewModel? _focusedTile;
     private MpvPlayerView? _focusPlayer;
+    private IWorkspacePlayer? _activeFocusPlayer;
+    private CancellationTokenSource? _focusCts;
+    private CancellationTokenSource? _focusReloadCts;
+    private EventHandler? _focusReloadHandler;
     private Dictionary<string, bool>? _focusMuteSnapshot;
     private Dictionary<string, bool>? _focusPauseSnapshot;
     private Dictionary<string, bool>? _masterMuteSnapshot;
@@ -110,8 +114,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         _services = services;
         _players = new WorkspacePlayerManager(
             services,
-            static () => new MpvPlayerView(),
+            () => WorkspacePlayerFactory?.Invoke() ?? new MpvPlayerView(),
             () => new GpuLoadSnapshot(SystemStatus.Metrics.GpuUtilization, SystemStatus.Metrics.GpuDecoder));
+        _players.PlayerBecamePlaying = OnWorkspacePlayerBecamePlaying;
         RoomCatalog = new RoomCatalogViewModel(services.Rooms, services.Platforms, services.Credentials, this);
         LayoutProfiles = new WorkspaceLayoutProfileViewModel(services.Profiles, CreateDefaultProfileLayoutJson, this);
 
@@ -845,7 +850,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             }
         }
 
-        if (_focusPlayer is { } focusPlayer)
+        if ((_activeFocusPlayer ?? _focusPlayer) is { } focusPlayer)
         {
             focusPlayer.DanmakuMasterEnabled = _danmakuMasterEnabled;
             focusPlayer.DanmakuStickersEnabled = _danmakuStickersEnabled;
@@ -952,7 +957,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
 
         if (ReferenceEquals(tile, _focusedTile))
         {
-            _focusPlayer?.PushDanmaku(messages);
+            (_activeFocusPlayer ?? _focusPlayer)?.PushDanmaku(messages);
         }
     }
 
@@ -1329,6 +1334,45 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         _focusPauseSnapshot = null;
     }
 
+    /// <summary>测试接缝：替换工作区窗格播放器工厂（null 时创建真实 MpvPlayerView）。</summary>
+    internal Func<IWorkspacePlayer>? WorkspacePlayerFactory { get; set; }
+
+    /// <summary>测试接缝：替换焦点全屏浮层播放器工厂（null 时创建真实 MpvPlayerView）。</summary>
+    internal Func<RoomTileViewModel, IWorkspacePlayer>? FocusPlayerFactory { get; set; }
+
+    /// <summary>测试接缝：替换焦点浮层启动挂载延时（默认 Task.Delay）。</summary>
+    internal Func<TimeSpan, CancellationToken, Task> FocusStartupDelay { get; set; } =
+        static (delay, ct) => Task.Delay(delay, ct);
+
+    /// <summary>测试接缝：访问工作区播放器管理器以验证后台起播与焦点全屏的联动。</summary>
+    internal WorkspacePlayerManager WorkspacePlayers => _players;
+
+    /// <summary>
+    /// 焦点全屏期间，若后台窗格因断流重连或离线复检重新起播进入 Playing，
+    /// 自动补做静音与暂停并记录快照，防止隐藏窗格恢复解码抢占 GPU 或漏声。
+    /// </summary>
+    private void OnWorkspacePlayerBecamePlaying(RoomTileViewModel tile, IWorkspacePlayer player)
+    {
+        if (_disposed || !IsFocused || ReferenceEquals(player, _activeFocusPlayer))
+        {
+            return;
+        }
+
+        _focusMuteSnapshot ??= new Dictionary<string, bool>(StringComparer.Ordinal);
+        _focusMuteSnapshot.TryAdd(tile.PaneId, player.IsMuted);
+
+        _focusPauseSnapshot ??= new Dictionary<string, bool>(StringComparer.Ordinal);
+        _focusPauseSnapshot.TryAdd(tile.PaneId, false);
+
+        player.SetMute(true);
+        player.SetPaused(true);
+        player.ClearDanmaku();
+    }
+
+    private static StreamQuality? SelectFocusQuality(RoomStatus status)
+        => QualityPolicy.Choose(status, 1080, 1, true)
+           ?? status.AvailableQualities.FirstOrDefault();
+
     /// <summary>
     /// 全屏用独立 MpvPlayerView 浮层播放，避免移动原窗格的 OpenGL 控件。
     /// 原窗格播放器全部静音，只保留浮层声音。
@@ -1348,8 +1392,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
 
         ExitFocus();
 
-        var quality = QualityPolicy.Choose(tile.Status, 1080, 1, true)
-                      ?? tile.Status.AvailableQualities.FirstOrDefault();
+        var quality = SelectFocusQuality(tile.Status);
         if (quality is null)
         {
             StatusText = MainWindowStatusText.FullscreenNoQuality();
@@ -1362,7 +1405,19 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         ShowFocusHint();
 
         // DataContext 指向原窗格 tile：弹幕开关、标题等绑定在浮层里同样生效。
-        var player = new MpvPlayerView { RoomTitle = tile.DisplayTitle, DataContext = tile };
+        IWorkspacePlayer player;
+        if (FocusPlayerFactory is not null)
+        {
+            player = FocusPlayerFactory(tile);
+            FocusPlayer = player as MpvPlayerView;
+        }
+        else
+        {
+            var mpvPlayer = new MpvPlayerView { RoomTitle = tile.DisplayTitle, DataContext = tile };
+            player = mpvPlayer;
+            FocusPlayer = mpvPlayer;
+        }
+
         player.DanmakuMasterEnabled = _danmakuMasterEnabled;
         player.DanmakuStickersEnabled = _danmakuStickersEnabled;
         player.DanmakuEmoteImagesEnabled = _danmakuEmoteImagesEnabled;
@@ -1371,18 +1426,134 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             player.SetMute(true);
         }
 
-        FocusPlayer = player;
+        var focusCts = new CancellationTokenSource();
+        var token = focusCts.Token;
+        EventHandler reloadHandler = (_, _) => _ = ReloadFocusPlayerAsync(tile, player, token);
+        player.RefreshRequested += reloadHandler;
+        player.ReconnectRequested += reloadHandler;
+
+        _focusCts = focusCts;
+        _focusReloadHandler = reloadHandler;
+        _activeFocusPlayer = player;
         StatusText = MainWindowStatusText.FullscreenEntered(tile.DisplayTitle);
 
         try
         {
             // 让浮层先完成挂载/GL 初始化，再 loadfile。
-            await Task.Delay(150);
-            await player.PlayAsync(quality);
+            await FocusStartupDelay(TimeSpan.FromMilliseconds(150), token);
+            if (token.IsCancellationRequested || !ReferenceEquals(_activeFocusPlayer, player))
+            {
+                return;
+            }
+
+            await player.PlayAsync(quality, token);
+        }
+        catch (OperationCanceledException)
+        {
+            // 退出焦点或切换焦点房间时的正常取消，静默返回。
+        }
+        catch (ObjectDisposedException)
+        {
+            // 焦点浮层在起播完成前已被 ExitFocus 释放，静默返回。
         }
         catch (Exception ex)
         {
-            StatusText = MainWindowStatusText.FullscreenPlayFailed(ex.Message);
+            if (!token.IsCancellationRequested && ReferenceEquals(_activeFocusPlayer, player))
+            {
+                StatusText = MainWindowStatusText.FullscreenPlayFailed(ex.Message);
+            }
+        }
+    }
+
+    private async Task ReloadFocusPlayerAsync(
+        RoomTileViewModel tile,
+        IWorkspacePlayer player,
+        CancellationToken focusToken)
+    {
+        if (_disposed || focusToken.IsCancellationRequested || !ReferenceEquals(_activeFocusPlayer, player))
+        {
+            return;
+        }
+
+        var previousReload = _focusReloadCts;
+        var reloadCts = CancellationTokenSource.CreateLinkedTokenSource(focusToken);
+        _focusReloadCts = reloadCts;
+        previousReload?.Cancel();
+
+        var token = reloadCts.Token;
+        try
+        {
+            var status = tile.Status;
+            if (tile.HasRoom)
+            {
+                try
+                {
+                    var provider = _services.Platforms.GetProvider(tile.Platform);
+                    var cookie = await _services.Credentials.GetCookieAsync(tile.Platform, token);
+                    var fresh = await provider.GetRoomStatusAsync(tile.RoomId, cookie, token);
+                    if (fresh.IsLive && fresh.AvailableQualities.Count > 0)
+                    {
+                        tile.Status = fresh;
+                        status = fresh;
+                    }
+                    else if (!fresh.IsLive)
+                    {
+                        if (!token.IsCancellationRequested && ReferenceEquals(_activeFocusPlayer, player))
+                        {
+                            player.ShowOffline("主播未开播");
+                        }
+
+                        return;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception)
+                {
+                    // 平台刷新失败时回退使用当前已知房间状态按焦点策略重连。
+                }
+            }
+
+            if (token.IsCancellationRequested || !ReferenceEquals(_activeFocusPlayer, player))
+            {
+                return;
+            }
+
+            var quality = status is null ? null : SelectFocusQuality(status);
+            if (quality is null)
+            {
+                StatusText = MainWindowStatusText.FullscreenNoQuality();
+                return;
+            }
+
+            await player.PlayAsync(quality, token);
+        }
+        catch (OperationCanceledException)
+        {
+            // 退出焦点或被新一轮刷新/重连取代。
+        }
+        catch (ObjectDisposedException)
+        {
+            // 焦点浮层已释放。
+        }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested && ReferenceEquals(_activeFocusPlayer, player))
+            {
+                player.ShowFailed(ex.Message);
+                StatusText = MainWindowStatusText.FullscreenPlayFailed(ex.Message);
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_focusReloadCts, reloadCts))
+            {
+                _focusReloadCts = null;
+            }
+
+            reloadCts.Dispose();
         }
     }
 
@@ -1393,9 +1564,34 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             return;
         }
 
-        var player = FocusPlayer;
+        var focusReloadCts = _focusReloadCts;
+        _focusReloadCts = null;
+        focusReloadCts?.Cancel();
+
+        var focusCts = _focusCts;
+        _focusCts = null;
+        if (focusCts is not null)
+        {
+            focusCts.Cancel();
+            focusCts.Dispose();
+        }
+
+        var player = _activeFocusPlayer ?? FocusPlayer;
+        var reloadHandler = _focusReloadHandler;
+        _focusReloadHandler = null;
+        _activeFocusPlayer = null;
         FocusPlayer = null;
-        player?.Dispose();
+        if (player is not null)
+        {
+            if (reloadHandler is not null)
+            {
+                player.RefreshRequested -= reloadHandler;
+                player.ReconnectRequested -= reloadHandler;
+            }
+
+            player.Dispose();
+        }
+
         RestoreFocusPauseState();
 
         if (_focusMuteSnapshot is not null && Layout is not null)
@@ -1416,6 +1612,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         OnPropertyChanged(nameof(FocusedTitle));
         OnPropertyChanged(nameof(ShowDockWorkspace));
         OnPropertyChanged(nameof(ShowFreeformCanvas));
+        OnPropertyChanged(nameof(ShouldPushDanmakuToTiles));
         StatusText = MainWindowStatusText.FullscreenExited();
     }
 
@@ -1453,7 +1650,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     /// <summary>顶部全部静音：首次记录每路静音状态，恢复时按原状态还原，而不是全部开声。</summary>
     public void ToggleMasterMute()
     {
-        if (Layout is null && FocusPlayer is null)
+        var activeFocusPlayer = _activeFocusPlayer ?? FocusPlayer;
+        if (Layout is null && activeFocusPlayer is null)
         {
             return;
         }
@@ -1473,7 +1671,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
                 player.SetMute(true);
             }
 
-            if (FocusPlayer is { } focusPlayer)
+            if (activeFocusPlayer is { } focusPlayer)
             {
                 _masterMuteSnapshot["focus"] = focusPlayer.IsMuted;
                 focusPlayer.SetMute(true);
@@ -1494,7 +1692,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
                 }
             }
 
-            if (FocusPlayer is { } focusPlayer && _masterMuteSnapshot.TryGetValue("focus", out var focusMuted))
+            if (activeFocusPlayer is { } focusPlayer && _masterMuteSnapshot.TryGetValue("focus", out var focusMuted))
             {
                 focusPlayer.SetMute(focusMuted);
             }
