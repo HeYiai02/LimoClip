@@ -1,4 +1,6 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using LiveMonitor.Core.Enums;
 
 namespace LiveMonitor.Desktop.Player;
 
@@ -23,6 +25,12 @@ internal static class AudioMeterLogic
 
     /// <summary>只读文件尾的最大字节数，避免长时间运行时把整个日志读进内存。</summary>
     internal const int MaxTailBytes = 8192;
+
+    /// <summary>历史孤儿电平临时文件的清理阈值（超过 1 小时未修改）。</summary>
+    internal static readonly TimeSpan StaleMeterFileAge = TimeSpan.FromHours(1);
+
+    /// <summary>电平临时文件通配符。</summary>
+    internal const string MeterFilePattern = "meter-*.txt";
 
     /// <summary>
     /// 构造挂到 mpv <c>af</c> 上的 astats filter。ffmpeg 的 filter 参数以 ':' 分隔，
@@ -88,5 +96,77 @@ internal static class AudioMeterLogic
         return targetLevel >= currentLevel
             ? targetLevel
             : currentLevel * FalloffFactor + targetLevel * FalloffRemainder;
+    }
+
+    /// <summary>当前帧是否应读取音频电平临时文件：暂停或非播放态跳过读盘。</summary>
+    internal static bool ShouldReadMeter(
+        bool meterAttached,
+        [NotNullWhen(true)] string? meterPath,
+        PlayerState state,
+        bool paused)
+        => meterAttached && !string.IsNullOrEmpty(meterPath) && state == PlayerState.Playing && !paused;
+
+    /// <summary>
+    /// 清理目录中超过阈值未修改的历史孤儿 <c>meter-*.txt</c> 文件；
+    /// 忽略正在被其他进程占用的文件，不抛出 IO 异常。
+    /// </summary>
+    internal static int CleanupStaleMeterFiles(string? directory, DateTimeOffset nowUtc, TimeSpan? maxAge = null)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+        {
+            return 0;
+        }
+
+        var threshold = maxAge ?? StaleMeterFileAge;
+        var deleted = 0;
+        IEnumerable<string> files;
+        try
+        {
+            files = Directory.EnumerateFiles(directory, MeterFilePattern);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return 0;
+        }
+
+        foreach (var path in files)
+        {
+            try
+            {
+                var lastWriteUtc = new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero);
+                if (nowUtc - lastWriteUtc < threshold)
+                {
+                    continue;
+                }
+
+                File.Delete(path);
+                deleted++;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                // 其它实例仍在写入或句柄未释放时忽略。
+            }
+        }
+
+        return deleted;
+    }
+
+    internal static void TryDeleteMeterFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+        }
     }
 }

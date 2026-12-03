@@ -1,3 +1,4 @@
+using LiveMonitor.Core.Enums;
 using LiveMonitor.Desktop.Player;
 using Xunit;
 
@@ -122,5 +123,72 @@ public sealed class AudioMeterLogicTests
         Assert.Equal(-60d, AudioMeterLogic.MinimumDecibels);
         Assert.Equal(8192, AudioMeterLogic.MaxTailBytes);
         Assert.Contains("lavfi.astats.Overall.RMS_level=", AudioMeterLogic.RmsKey);
+    }
+
+    [Theory]
+    [InlineData(true, "meter.txt", PlayerState.Playing, false, true)]
+    [InlineData(true, "meter.txt", PlayerState.Playing, true, false)]
+    [InlineData(false, "meter.txt", PlayerState.Playing, false, false)]
+    [InlineData(true, null, PlayerState.Playing, false, false)]
+    [InlineData(true, "meter.txt", PlayerState.Loading, false, false)]
+    public void ShouldReadMeter_SkipsWhenPausedOrNotPlaying(
+        bool meterAttached,
+        string? meterPath,
+        PlayerState state,
+        bool paused,
+        bool expected)
+    {
+        Assert.Equal(expected, AudioMeterLogic.ShouldReadMeter(meterAttached, meterPath, state, paused));
+    }
+
+    [Fact]
+    public void CleanupStaleMeterFiles_DeletesOnlyStaleUnoccupiedMeterFiles()
+    {
+        var directory = Path.Combine(
+            Path.GetTempPath(),
+            "LiveMonitor.Desktop.Tests",
+            "AudioMeterCleanup",
+            Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var now = new DateTimeOffset(2026, 12, 3, 8, 0, 0, TimeSpan.Zero);
+            var stalePath = Path.Combine(directory, "meter-stale.txt");
+            var freshPath = Path.Combine(directory, "meter-fresh.txt");
+            var lockedStalePath = Path.Combine(directory, "meter-locked.txt");
+            var unrelatedStalePath = Path.Combine(directory, "other-stale.txt");
+
+            File.WriteAllText(stalePath, "old");
+            File.WriteAllText(freshPath, "new");
+            File.WriteAllText(lockedStalePath, "locked");
+            File.WriteAllText(unrelatedStalePath, "keep");
+
+            File.SetLastWriteTimeUtc(stalePath, now.AddHours(-2).UtcDateTime);
+            File.SetLastWriteTimeUtc(freshPath, now.AddMinutes(-15).UtcDateTime);
+            File.SetLastWriteTimeUtc(lockedStalePath, now.AddHours(-3).UtcDateTime);
+            File.SetLastWriteTimeUtc(unrelatedStalePath, now.AddHours(-5).UtcDateTime);
+
+            int deleted;
+            using (new FileStream(lockedStalePath, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                deleted = AudioMeterLogic.CleanupStaleMeterFiles(directory, now);
+            }
+
+            Assert.Equal(1, deleted);
+            Assert.False(File.Exists(stalePath));
+            Assert.True(File.Exists(freshPath));
+            Assert.True(File.Exists(lockedStalePath));
+            Assert.True(File.Exists(unrelatedStalePath));
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+            catch
+            {
+            }
+        }
     }
 }
