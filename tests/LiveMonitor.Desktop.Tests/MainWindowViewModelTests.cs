@@ -1,6 +1,8 @@
 using System.Reflection;
 using LiveMonitor.Core.Entities;
 using LiveMonitor.Core.Enums;
+using LiveMonitor.Core.Models;
+using LiveMonitor.Desktop.Player;
 using LiveMonitor.Desktop.ViewModels;
 using Xunit;
 
@@ -486,5 +488,176 @@ public sealed class MainWindowViewModelTests
             Assert.NotNull(field);
             Assert.Null(field!.GetValue(tile));
         }
+    }
+
+    [Fact]
+    public Task ToggleMasterMute_AfterSwappingPanesWhileMuted_RestoresMuteStateByLiveRoomId() =>
+        ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context =>
+            {
+                var roomA = await ViewModelTestHarness.AddRoomAsync(context, 1, "主播A", roomId: "cs_mute_a");
+                var roomB = await ViewModelTestHarness.AddRoomAsync(context, 2, "主播B", roomId: "cs_mute_b");
+                roomA.RawUrl = string.Empty;
+                roomB.RawUrl = string.Empty;
+                await context.Services.Rooms.UpdateAsync(roomA);
+                await context.Services.Rooms.UpdateAsync(roomB);
+            },
+            async (_, viewModel) =>
+            {
+                viewModel.WorkspacePlayerFactory = () => new StubWorkspacePlayer();
+                var roomA = viewModel.Rooms.Single(item => item.Room.RoomId == "cs_mute_a");
+                var roomB = viewModel.Rooms.Single(item => item.Room.RoomId == "cs_mute_b");
+
+                await viewModel.AddRoomToWorkspaceAsync(roomA.Id, startPlayback: false);
+                await viewModel.AddRoomToWorkspaceAsync(roomB.Id, startPlayback: false);
+
+                var tileA = viewModel.WorkspaceTiles.Single(tile => tile.LiveRoomId == roomA.Id);
+                var tileB = viewModel.WorkspaceTiles.Single(tile => tile.LiveRoomId == roomB.Id);
+                var playerA = new StubWorkspacePlayer { IsMuted = false };
+                var playerB = new StubWorkspacePlayer { IsMuted = true };
+                tileA.PlayerView = playerA;
+                tileB.PlayerView = playerB;
+
+                // 1. 开启全局静音：全部静音。
+                viewModel.ToggleMasterMute();
+                Assert.True(viewModel.IsMasterMuted);
+                Assert.True(playerA.IsMuted);
+                Assert.True(playerB.IsMuted);
+
+                // 2. 全局静音期间互换两个窗格的房间。
+                tileA.RequestSwap(tileB);
+                await ViewModelTestHarness.WaitUntilAsync(
+                    () => tileA.LiveRoomId == roomB.Id && tileB.LiveRoomId == roomA.Id
+                        && tileA.PlayerView is not null && tileB.PlayerView is not null,
+                    "等待窗格互换房间并创建播放器超时");
+
+                // 互换后的两个窗格在全局静音开启期间均保持静音。
+                Assert.True(tileA.PlayerView!.IsMuted);
+                Assert.True(tileB.PlayerView!.IsMuted);
+
+                // 3. 解除全局静音：按 LiveRoomId 恢复——房间 A 恢复有声，房间 B 保持静音。
+                viewModel.ToggleMasterMute();
+                Assert.False(viewModel.IsMasterMuted);
+                var currentRoomATile = viewModel.WorkspaceTiles.Single(tile => tile.LiveRoomId == roomA.Id);
+                var currentRoomBTile = viewModel.WorkspaceTiles.Single(tile => tile.LiveRoomId == roomB.Id);
+                Assert.False(currentRoomATile.PlayerView!.IsMuted);
+                Assert.True(currentRoomBTile.PlayerView!.IsMuted);
+            });
+
+    [Fact]
+    public Task ToggleMasterMute_RoomAddedWhileMutedAndFocusPlayer_KeepsNewRoomMutedAndRestoresFocus() =>
+        ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context =>
+            {
+                var roomA = await ViewModelTestHarness.AddRoomAsync(context, 1, "主播A", roomId: "cs_mute_add_a");
+                var roomC = await ViewModelTestHarness.AddRoomAsync(context, 2, "主播C", roomId: "cs_mute_add_c");
+                roomA.RawUrl = string.Empty;
+                roomC.RawUrl = string.Empty;
+                await context.Services.Rooms.UpdateAsync(roomA);
+                await context.Services.Rooms.UpdateAsync(roomC);
+            },
+            async (_, viewModel) =>
+            {
+                viewModel.WorkspacePlayerFactory = () => new StubWorkspacePlayer { IsMuted = false };
+                var roomA = viewModel.Rooms.Single(item => item.Room.RoomId == "cs_mute_add_a");
+                var roomC = viewModel.Rooms.Single(item => item.Room.RoomId == "cs_mute_add_c");
+
+                await viewModel.AddRoomToWorkspaceAsync(roomA.Id, startPlayback: false);
+                var tileA = viewModel.WorkspaceTiles.Single(tile => tile.LiveRoomId == roomA.Id);
+                tileA.PlayerView = new StubWorkspacePlayer { IsMuted = false };
+
+                // 模拟焦点浮层处于有声态。
+                var focusPlayer = new StubWorkspacePlayer { IsMuted = false };
+                var activeFocusField = typeof(MainWindowViewModel).GetField("_activeFocusPlayer", BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.NotNull(activeFocusField);
+                activeFocusField!.SetValue(viewModel, focusPlayer);
+
+                viewModel.ToggleMasterMute();
+                Assert.True(viewModel.IsMasterMuted);
+                Assert.True(tileA.PlayerView.IsMuted);
+                Assert.True(focusPlayer.IsMuted);
+
+                // 全局静音期间新加入房间 C（并触发起播）：房间 C 应保持静音。
+                await viewModel.AddRoomToWorkspaceAsync(roomC.Id, startPlayback: true);
+                var tileC = viewModel.WorkspaceTiles.Single(tile => tile.LiveRoomId == roomC.Id);
+                Assert.NotNull(tileC.PlayerView);
+                Assert.True(tileC.PlayerView!.IsMuted);
+
+                // 静音期间重连/起播进入 Playing 时也不得解除静音。
+                var stubC = Assert.IsType<StubWorkspacePlayer>(tileC.PlayerView);
+                stubC.SetMute(false);
+                stubC.SimulatePlaying();
+                Assert.True(stubC.IsMuted);
+
+                // 解除全局静音：房间 A 与焦点浮层恢复有声，静音期间新加入的房间 C 保持静音。
+                activeFocusField.SetValue(viewModel, focusPlayer);
+                viewModel.ToggleMasterMute();
+                var restoredA = viewModel.WorkspaceTiles.Single(tile => tile.LiveRoomId == roomA.Id);
+                Assert.False(restoredA.PlayerView!.IsMuted);
+                Assert.False(focusPlayer.IsMuted);
+                Assert.True(tileC.PlayerView!.IsMuted);
+            });
+
+    private sealed class StubWorkspacePlayer : IWorkspacePlayer
+    {
+        public Avalonia.Controls.Control? View => null;
+        public string? RoomTitle { get; set; }
+        public PlayerState State { get; private set; } = PlayerState.Offline;
+        public bool IsMuted { get; set; }
+        public int Volume { get; private set; } = 80;
+        public bool DanmakuMasterEnabled { get; set; }
+        public bool DanmakuStickersEnabled { get; set; }
+        public bool DanmakuEmoteImagesEnabled { get; set; }
+        public bool IsPaused { get; private set; }
+        public StreamQuality? CurrentQuality { get; private set; }
+
+#pragma warning disable CS0067
+        public event EventHandler? StateChanged;
+        public event EventHandler? ReconnectRequested;
+        public event EventHandler? RefreshRequested;
+#pragma warning restore CS0067
+
+        public void SimulatePlaying()
+        {
+            State = PlayerState.Playing;
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        public Task PlayAsync(StreamQuality quality, CancellationToken ct = default)
+        {
+            CurrentQuality = quality;
+            State = PlayerState.Playing;
+            StateChanged?.Invoke(this, EventArgs.Empty);
+            return Task.CompletedTask;
+        }
+
+        public Task SwitchQualityAsync(StreamQuality quality, CancellationToken ct = default)
+        {
+            CurrentQuality = quality;
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken ct = default)
+        {
+            State = PlayerState.Offline;
+            return Task.CompletedTask;
+        }
+
+        public void SetMute(bool muted) => IsMuted = muted;
+        public void SetVolume(int volume) => Volume = volume;
+        public void SetPaused(bool paused) => IsPaused = paused;
+        public void SetCompactMode(bool enabled) { }
+        public PlayerHealthMetrics GetHealthMetrics() => PlayerHealthMetrics.Empty;
+        public void PushDanmaku(IReadOnlyList<DanmakuMessage> messages) { }
+        public void ClearDanmaku() { }
+        public void SetChromeVisible(bool visible) { }
+        public void SetDanmakuEnabled(bool enabled) { }
+        public void ShowLoading(string? detail = null) { }
+        public void ShowOffline(string? detail = null) { }
+        public void ShowFailed(string? detail = null) { }
+        public bool TryAdoptSessionFrom(IWorkspacePlayer source, string? detail = null) => false;
+        public void Dispose() { }
     }
 }

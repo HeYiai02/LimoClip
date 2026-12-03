@@ -66,7 +66,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     private EventHandler? _focusReloadHandler;
     private Dictionary<string, bool>? _focusMuteSnapshot;
     private Dictionary<string, bool>? _focusPauseSnapshot;
-    private Dictionary<string, bool>? _masterMuteSnapshot;
+    private Dictionary<Guid, bool>? _masterMuteSnapshot;
+    private bool? _masterMuteFocusWasMuted;
     private bool _isMasterMuted;
     private DispatcherTimer? _healthTimer;
     private DispatcherTimer? _focusHintTimer;
@@ -1036,6 +1037,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             StatusText = MainWindowStatusText.RoomAddedToWorkspace(empty.DisplayTitle);
             if (startPlayback)
             {
+                if (IsMasterMuted)
+                {
+                    _players.EnsurePlayer(empty).SetMute(true);
+                }
+
                 await _players.StartAsync(empty, ct).ConfigureAwait(true);
             }
 
@@ -1274,6 +1280,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         source.Assign(targetRoom);
         target.Assign(sourceRoom);
 
+        if (IsMasterMuted)
+        {
+            _players.EnsurePlayer(source).SetMute(true);
+            _players.EnsurePlayer(target).SetMute(true);
+        }
+
         await Task.WhenAll(
             _players.StartAsync(source),
             _players.StartAsync(target)).ConfigureAwait(true);
@@ -1379,7 +1391,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     /// </summary>
     private void OnWorkspacePlayerBecamePlaying(RoomTileViewModel tile, IWorkspacePlayer player)
     {
-        if (_disposed || !IsFocused || ReferenceEquals(player, _activeFocusPlayer))
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (IsMasterMuted)
+        {
+            player.SetMute(true);
+        }
+
+        if (!IsFocused || ReferenceEquals(player, _activeFocusPlayer))
         {
             return;
         }
@@ -1673,7 +1695,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         IsFocusHintVisible = false;
     }
 
-    /// <summary>顶部全部静音：首次记录每路静音状态，恢复时按原状态还原，而不是全部开声。</summary>
+    /// <summary>顶部全部静音：首次按 LiveRoomId 记录每路静音状态，恢复时按房间还原，避免互换/重排后错位。</summary>
     public void ToggleMasterMute()
     {
         var activeFocusPlayer = _activeFocusPlayer ?? FocusPlayer;
@@ -1684,7 +1706,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
 
         if (!IsMasterMuted)
         {
-            _masterMuteSnapshot = new Dictionary<string, bool>(StringComparer.Ordinal);
+            _masterMuteSnapshot = new Dictionary<Guid, bool>();
             foreach (var tile in WorkspaceDockBuilder.EnumerateTiles(Layout))
             {
                 var player = tile.PlayerView;
@@ -1693,14 +1715,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
                     continue;
                 }
 
-                _masterMuteSnapshot[tile.PaneId] = player.IsMuted;
+                if (tile.HasRoom)
+                {
+                    _masterMuteSnapshot[tile.LiveRoomId] = player.IsMuted;
+                }
+
                 player.SetMute(true);
             }
 
             if (activeFocusPlayer is { } focusPlayer)
             {
-                _masterMuteSnapshot["focus"] = focusPlayer.IsMuted;
+                _masterMuteFocusWasMuted = focusPlayer.IsMuted;
                 focusPlayer.SetMute(true);
+            }
+            else
+            {
+                _masterMuteFocusWasMuted = null;
             }
 
             IsMasterMuted = true;
@@ -1712,19 +1742,20 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         {
             foreach (var tile in WorkspaceDockBuilder.EnumerateTiles(Layout))
             {
-                if (_masterMuteSnapshot.TryGetValue(tile.PaneId, out var muted))
+                if (tile.HasRoom && _masterMuteSnapshot.TryGetValue(tile.LiveRoomId, out var muted))
                 {
                     tile.PlayerView?.SetMute(muted);
                 }
             }
+        }
 
-            if (activeFocusPlayer is { } focusPlayer && _masterMuteSnapshot.TryGetValue("focus", out var focusMuted))
-            {
-                focusPlayer.SetMute(focusMuted);
-            }
+        if (activeFocusPlayer is { } restoredFocusPlayer && _masterMuteFocusWasMuted is { } focusMuted)
+        {
+            restoredFocusPlayer.SetMute(focusMuted);
         }
 
         _masterMuteSnapshot = null;
+        _masterMuteFocusWasMuted = null;
         IsMasterMuted = false;
         StatusText = MainWindowStatusText.MuteRestored();
     }
@@ -1991,7 +2022,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             if (audio.TryGetValue(tile.LiveRoomId, out var state))
             {
                 player.SetVolume(state.Volume);
-                player.SetMute(state.Muted);
+                player.SetMute(IsMasterMuted || state.Muted);
+            }
+            else if (IsMasterMuted)
+            {
+                player.SetMute(true);
             }
 
             player.ShowLoading(MainWindowStatusText.PlayerReconnecting);
