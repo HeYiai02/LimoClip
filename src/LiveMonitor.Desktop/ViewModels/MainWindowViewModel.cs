@@ -467,13 +467,35 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         }
     }
 
-    /// <summary>在画布/Dock 窗格重新挂好之后创建播放器（PlayAsync 需要控件已在视觉树上渲染就绪）。</summary>
-    public async Task StartWorkspacePlayersAsync(CancellationToken ct = default)
+    /// <summary>在画布/Dock 窗格重新挂好之后并发创建并起播全部活跃房间（由 WorkspacePlayerManager._parseGate 控制解析并发上限）。</summary>
+    public Task StartWorkspacePlayersAsync(CancellationToken ct = default)
+        => StartTilesConcurrentlyAsync(WorkspaceTiles, ct);
+
+    private Task StartTilesConcurrentlyAsync(IEnumerable<RoomTileViewModel> tiles, CancellationToken ct = default)
     {
-        foreach (var tile in WorkspaceTiles.Where(tile => tile.HasRoom).ToList())
+        var targets = tiles.Where(tile => tile.HasRoom).ToList();
+        if (targets.Count == 0)
         {
-            await _players.StartAsync(tile, ct).ConfigureAwait(true);
+            return Task.CompletedTask;
         }
+
+        // 先批量登记句柄：使每路在并发起播阶段就能看到完整的工作区路数下限，避免前几路先选高画质再二次重切。
+        foreach (var tile in targets)
+        {
+            var player = _players.EnsurePlayer(tile);
+            if (IsMasterMuted)
+            {
+                player.SetMute(true);
+            }
+        }
+
+        var starts = new List<Task>(targets.Count);
+        foreach (var tile in targets)
+        {
+            starts.Add(_players.StartAsync(tile, ct));
+        }
+
+        return Task.WhenAll(starts);
     }
 
     /// <summary>
@@ -2015,8 +2037,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         IReadOnlyDictionary<Guid, TileAudioSnapshot> audio,
         CancellationToken ct)
     {
-        var starts = new List<Task>();
-        foreach (var tile in WorkspaceDockBuilder.EnumerateTiles(layout).Where(tile => tile.HasRoom))
+        var activeTiles = WorkspaceDockBuilder.EnumerateTiles(layout).Where(tile => tile.HasRoom).ToList();
+        foreach (var tile in activeTiles)
         {
             var player = _players.EnsurePlayer(tile);
             if (audio.TryGetValue(tile.LiveRoomId, out var state))
@@ -2030,6 +2052,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             }
 
             player.ShowLoading(MainWindowStatusText.PlayerReconnecting);
+        }
+
+        var starts = new List<Task>(activeTiles.Count);
+        foreach (var tile in activeTiles)
+        {
             starts.Add(_players.StartAsync(tile, ct));
         }
 
@@ -2550,10 +2577,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             await Task.Delay(120).ConfigureAwait(true);
         }
 
-        foreach (var tile in newTiles.Where(tile => tile.PlayerView is null))
-        {
-            await _players.StartAsync(tile).ConfigureAwait(true);
-        }
+        await StartTilesConcurrentlyAsync(newTiles.Where(tile => tile.PlayerView is null)).ConfigureAwait(true);
 
         SyncDanmakuSubscriptions();
     }

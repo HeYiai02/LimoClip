@@ -240,6 +240,11 @@ public sealed class WorkspacePlayerManager : IDisposable
 
             if (!status.IsLive || status.AvailableQualities.Count == 0)
             {
+                lock (_gate)
+                {
+                    _statuses[tile.PaneId] = status;
+                }
+
                 player.ShowOffline("主播未开播");
                 ScheduleOfflinePoll(tile);
                 return;
@@ -298,7 +303,23 @@ public sealed class WorkspacePlayerManager : IDisposable
         }
     }
 
-    private int CountActiveRoomsLocked() => _statuses.Values.Count(status => status.IsLive);
+    private int CountActiveRoomsLocked()
+    {
+        var live = _statuses.Values.Count(status => status.IsLive && status.AvailableQualities.Count > 0);
+        // 并发起播时，先拿到状态的窗格尚未等到其他窗格写回 _statuses；
+        // 把已注册句柄且尚未得出结果的在启窗格纳入下限，避免前几路先选高画质再二次重切。
+        var pending = 0;
+        foreach (var pair in _playerByPane)
+        {
+            if (!_statuses.ContainsKey(pair.Key)
+                && pair.Value.State is not PlayerState.Offline and not PlayerState.Failed)
+            {
+                pending++;
+            }
+        }
+
+        return live + pending;
+    }
 
     private static StreamQuality? ChooseQuality(RoomStatus status, double height, int activeRoomCount)
         => QualityPolicy.Choose(status, height, activeRoomCount);

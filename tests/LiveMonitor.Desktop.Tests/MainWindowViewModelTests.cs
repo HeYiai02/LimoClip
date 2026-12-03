@@ -674,8 +674,126 @@ public sealed class MainWindowViewModelTests
                 Assert.Equal("测试操作失败：模拟异常", viewModel.StatusText);
             });
 
+    [Fact]
+    public Task StartWorkspacePlayersAsync_StartsAllRoomsConcurrentlyWithoutBlockingOnSlowPane() =>
+        ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context =>
+            {
+                await ViewModelTestHarness.AddRoomAsync(context, 1, "并发主播1", roomId: "cs_conc_1");
+                await ViewModelTestHarness.AddRoomAsync(context, 2, "并发主播2", roomId: "cs_conc_2");
+                await ViewModelTestHarness.AddRoomAsync(context, 3, "并发主播3", roomId: "cs_conc_3");
+            },
+            async (_, viewModel) =>
+            {
+                var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var playCalls = 0;
+                var created = 0;
+                viewModel.WorkspacePlayerFactory = () =>
+                {
+                    var index = Interlocked.Increment(ref created);
+                    return new StubWorkspacePlayer
+                    {
+                        PlayHook = async ct =>
+                        {
+                            Interlocked.Increment(ref playCalls);
+                            if (index == 1)
+                            {
+                                firstEntered.TrySetResult();
+                                using var reg = ct.Register(() => releaseFirst.TrySetCanceled(ct));
+                                await releaseFirst.Task.ConfigureAwait(false);
+                            }
+                        }
+                    };
+                };
+
+                foreach (var roomId in new[] { "cs_conc_1", "cs_conc_2", "cs_conc_3" })
+                {
+                    var item = viewModel.Rooms.Single(r => r.Room.RoomId == roomId);
+                    await viewModel.AddRoomToWorkspaceAsync(item.Id, startPlayback: false);
+                }
+
+                var startTask = viewModel.StartWorkspacePlayersAsync();
+                await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // 第 1 路仍卡在 PlayAsync 时，第 2、3 路必须已并发进入 PlayAsync（不应串行等待第 1 路）。
+                await ViewModelTestHarness.WaitUntilAsync(
+                    () => Volatile.Read(ref playCalls) >= 3,
+                    "并发起播时第 2、3 路不应被卡住的第 1 路阻塞");
+
+                releaseFirst.TrySetResult();
+                await startTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(3, Volatile.Read(ref playCalls));
+            });
+
+    [Fact]
+    public Task LoadProfileAsync_Rebuild_StartsAllNewTilesConcurrently() =>
+        ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context =>
+            {
+                await ViewModelTestHarness.AddRoomAsync(context, 1, "方案并发1", roomId: "cs_prof_c1");
+                await ViewModelTestHarness.AddRoomAsync(context, 2, "方案并发2", roomId: "cs_prof_c2");
+                await ViewModelTestHarness.AddRoomAsync(context, 3, "方案并发3", roomId: "cs_prof_c3");
+            },
+            async (_, viewModel) =>
+            {
+                foreach (var roomId in new[] { "cs_prof_c1", "cs_prof_c2", "cs_prof_c3" })
+                {
+                    var item = viewModel.Rooms.Single(r => r.Room.RoomId == roomId);
+                    await viewModel.AddRoomToWorkspaceAsync(item.Id, startPlayback: false);
+                }
+
+                await viewModel.SaveAsAsync("三路并发方案");
+                var threeRoomProfile = viewModel.Profiles.Single(p => p.Name == "三路并发方案");
+                var defaultProfile = viewModel.Profiles.Single(p => p.Name == "默认方案");
+
+                viewModel.SelectedProfile = defaultProfile;
+                await ViewModelTestHarness.WaitUntilAsync(
+                    () => viewModel.SelectedProfile?.Name == "默认方案" && viewModel.WorkspaceTiles.All(t => t.IsPlaceholder),
+                    "切回默认空方案超时");
+
+                var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var playCalls = 0;
+                var created = 0;
+                viewModel.WorkspacePlayerFactory = () =>
+                {
+                    var index = Interlocked.Increment(ref created);
+                    return new StubWorkspacePlayer
+                    {
+                        PlayHook = async ct =>
+                        {
+                            Interlocked.Increment(ref playCalls);
+                            if (index == 1)
+                            {
+                                firstEntered.TrySetResult();
+                                using var reg = ct.Register(() => releaseFirst.TrySetCanceled(ct));
+                                await releaseFirst.Task.ConfigureAwait(false);
+                            }
+                        }
+                    };
+                };
+
+                viewModel.SelectedProfile = threeRoomProfile;
+                await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                try
+                {
+                    await ViewModelTestHarness.WaitUntilAsync(
+                        () => Volatile.Read(ref playCalls) >= 3,
+                        "方案重建分支起播时第 2、3 路不应被卡住的第 1 路阻塞");
+                }
+                finally
+                {
+                    releaseFirst.TrySetResult();
+                }
+            });
+
     private sealed class StubWorkspacePlayer : IWorkspacePlayer
     {
+        public Func<CancellationToken, Task>? PlayHook { get; set; }
         public Avalonia.Controls.Control? View => null;
         public string? RoomTitle { get; set; }
         public PlayerState State { get; private set; } = PlayerState.Offline;
@@ -699,12 +817,16 @@ public sealed class MainWindowViewModelTests
             StateChanged?.Invoke(this, EventArgs.Empty);
         }
 
-        public Task PlayAsync(StreamQuality quality, CancellationToken ct = default)
+        public async Task PlayAsync(StreamQuality quality, CancellationToken ct = default)
         {
             CurrentQuality = quality;
+            if (PlayHook is not null)
+            {
+                await PlayHook(ct).ConfigureAwait(false);
+            }
+
             State = PlayerState.Playing;
             StateChanged?.Invoke(this, EventArgs.Empty);
-            return Task.CompletedTask;
         }
 
         public Task SwitchQualityAsync(StreamQuality quality, CancellationToken ct = default)
