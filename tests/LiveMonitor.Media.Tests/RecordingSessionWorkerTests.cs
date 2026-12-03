@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using LiveMonitor.Core.Entities;
 using LiveMonitor.Core.Enums;
 using LiveMonitor.Core.Interfaces;
 using LiveMonitor.Core.Models;
+using LiveMonitor.Danmaku;
 using LiveMonitor.Media.Recording;
 using Xunit;
 
@@ -348,6 +350,91 @@ public sealed class RecordingSessionWorkerTests
         Assert.Single(harness.Host.PersistOperations, operation => operation == "标记录制启动失败");
     }
 
+    [Fact]
+    public async Task FinalizeAsync_UnsubscribesDanmakuHandleMessagesReceivedBeforeDispose()
+    {
+        await using var harness = new WorkerHarness();
+        await harness.EnableDanmakuAsync();
+        var worker = harness.CreateWorker(enableDanmakuFile: true);
+        await worker.StartAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        var handle = GetPrivateField<DanmakuSessionHandle?>(worker, "_handle");
+        Assert.NotNull(handle);
+        Assert.NotNull(GetMessagesReceivedDelegate(handle!));
+
+        await worker.FinalizeAsync(requestedStop: true).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Null(GetPrivateField<DanmakuSessionHandle?>(worker, "_handle"));
+        Assert.Null(GetMessagesReceivedDelegate(handle!));
+    }
+
+    [Fact]
+    public async Task MonitorAsync_StallDetected_ClosesDanmakuAndJsonlAtomicallyBeforeStoppingRecorder()
+    {
+        await using var harness = new WorkerHarness();
+        await harness.EnableDanmakuAsync();
+        var stopEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var worker = harness.CreateWorker(
+            enableDanmakuFile: true,
+            configureRecorder: recorder =>
+            {
+                recorder.StopGracefullyHook = async () =>
+                {
+                    stopEntered.TrySetResult();
+                    await releaseStop.Task.ConfigureAwait(false);
+                };
+            });
+
+        await worker.StartAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        var handle = GetPrivateField<DanmakuSessionHandle?>(worker, "_handle");
+        Assert.NotNull(handle);
+        worker.StartMonitoring();
+
+        // 推进时钟超过 30 秒无进度阈值触发卡死分支。
+        harness.Clock.Advance(TimeSpan.FromSeconds(35));
+        await stopEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 进入 StopGracefullyAsync 时，弹幕句柄必须已退订并释放，_jsonl 也必须已原子关闭。
+        Assert.Null(GetPrivateField<DanmakuSessionHandle?>(worker, "_handle"));
+        Assert.Null(GetMessagesReceivedDelegate(handle!));
+        Assert.Null(GetPrivateField<DanmakuJsonlRecorder?>(worker, "_jsonl"));
+
+        // .jsonl 文件流已释放，应可直接独占打开读取。
+        using (var fs = new FileStream(worker.Session.DanmakuFilePath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.True(fs.Length > 0);
+        }
+
+        // 卡死收尾期间并发触发 FinalizeAsync 不应双重释放或抛异常。
+        var finalizeTask = worker.FinalizeAsync(requestedStop: false);
+        releaseStop.TrySetResult();
+        var session = await finalizeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        if (worker.MonitorTask is not null)
+        {
+            await worker.MonitorTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal(RecordingStatus.Failed, session.Status);
+    }
+
+    private static T GetPrivateField<T>(object target, string fieldName)
+    {
+        var field = target.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(field);
+        return (T)field!.GetValue(target)!;
+    }
+
+    private static Delegate? GetMessagesReceivedDelegate(DanmakuSessionHandle handle)
+    {
+        var field = typeof(DanmakuSessionHandle).GetField(
+            nameof(DanmakuSessionHandle.MessagesReceived),
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(field);
+        return (Delegate?)field!.GetValue(handle);
+    }
+
     /// <summary>worker 的最小宿主替身：记录回调顺序，可配置主播是否已下播。</summary>
     private sealed class FakeRecordingSessionWorkerHost : IRecordingSessionWorkerHost
     {
@@ -588,6 +675,25 @@ public sealed class RecordingSessionWorkerTests
 
         public FakeRecordingSessionWorkerHost Host { get; } = new();
 
+        public DanmakuManager? Danmaku { get; private set; }
+
+        public async Task EnableDanmakuAsync()
+        {
+            if (Danmaku is not null)
+            {
+                return;
+            }
+
+            Danmaku = new DanmakuManager(
+                new NullDanmakuClientFactory(),
+                new FakeCredentialStore(),
+                new NullBlocklistRepository(),
+                new FakeAppSettingsRepository(),
+                new NullHighlightEventRepository(),
+                clock: Clock.Read);
+            await Danmaku.InitializeAsync();
+        }
+
         public List<FakeFullStreamRecorder> Recorders
         {
             get
@@ -612,7 +718,8 @@ public sealed class RecordingSessionWorkerTests
 
         public RecordingSessionWorker CreateWorker(
             string name = "test",
-            Action<FakeFullStreamRecorder>? configureRecorder = null)
+            Action<FakeFullStreamRecorder>? configureRecorder = null,
+            bool enableDanmakuFile = false)
         {
             FakeFullStreamRecorder recorder;
             lock (_sync)
@@ -632,14 +739,14 @@ public sealed class RecordingSessionWorkerTests
                 StreamTitle = "测试直播间标题",
                 Status = RecordingStatus.Starting,
                 VideoFilePath = Path.Combine(OutputDirectory, name + ".mkv"),
-                DanmakuFilePath = string.Empty,
+                DanmakuFilePath = enableDanmakuFile ? Path.Combine(OutputDirectory, name + ".jsonl") : string.Empty,
                 StartedAt = Clock.Now.UtcDateTime,
             };
 
             var context = new RecordingSessionWorkerContext(
                 Host,
                 Tracker,
-                danmaku: null,
+                danmaku: Danmaku,
                 CreateRecorder,
                 Merger,
                 Clock.Read,
@@ -676,6 +783,11 @@ public sealed class RecordingSessionWorkerTests
                 }
             }
 
+            if (Danmaku is not null)
+            {
+                await Danmaku.DisposeAsync();
+            }
+
             try
             {
                 if (Directory.Exists(RootDirectory))
@@ -707,5 +819,35 @@ public sealed class RecordingSessionWorkerTests
                 return recorder;
             }
         }
+    }
+
+    private sealed class NullDanmakuClientFactory : IDanmakuClientFactory
+    {
+        public IDanmakuClient? Create(PlatformType platform, string roomId, string? cookie) => null;
+    }
+
+    private sealed class NullBlocklistRepository : IBlocklistRepository
+    {
+        public Task<IReadOnlyList<DanmakuBlockKeyword>> GetAllAsync(CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<DanmakuBlockKeyword>>(Array.Empty<DanmakuBlockKeyword>());
+
+        public Task AddAsync(DanmakuBlockKeyword keyword, CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task DeleteAsync(Guid id, CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task<bool> ExistsAsync(string keyword, CancellationToken ct = default) => Task.FromResult(false);
+    }
+
+    private sealed class NullHighlightEventRepository : IHighlightEventRepository
+    {
+        public Task AddAsync(HighlightEvent highlightEvent, CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task<IReadOnlyList<HighlightEvent>> GetRecentAsync(int limit = 200, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<HighlightEvent>>(Array.Empty<HighlightEvent>());
+
+        public Task<IReadOnlyList<HighlightEvent>> GetByRecordingSessionAsync(Guid sessionId, int limit = 500, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<HighlightEvent>>(Array.Empty<HighlightEvent>());
+
+        public Task ClearAsync(CancellationToken ct = default) => Task.CompletedTask;
     }
 }

@@ -170,6 +170,7 @@ internal sealed class RecordingSessionWorker
     private DateTimeOffset _lastProgressUtc;
     private double _lastBitrate;
     private int _danmakuCount;
+    private int _closedJsonlWrittenCount;
     private int _finalizeStarted;
 
     /// <summary>当前已订阅事件的录制器；分段切换/收尾前必须解绑，避免旧录制器的迟到事件污染新分段状态。</summary>
@@ -293,23 +294,10 @@ internal sealed class RecordingSessionWorker
     public async Task CleanupStartFailureAsync(Exception startError)
     {
         var session = Session;
-        DetachDanmaku();
         _context.HighlightTracker.Remove(Room.Platform, session.RoomId);
         _context.Host.RemoveActive(this);
 
-        var jsonl = _jsonl;
-        _jsonl = null;
-        if (jsonl is not null)
-        {
-            try
-            {
-                await jsonl.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _context.Host.Log($"启动失败清理弹幕文件异常：{ex.Message}");
-            }
-        }
+        await CloseDanmakuRecorderAsync("启动失败清理弹幕文件异常").ConfigureAwait(false);
 
         try
         {
@@ -380,20 +368,7 @@ internal sealed class RecordingSessionWorker
             {
             }
 
-            DetachDanmaku();
-            var jsonl = _jsonl;
-            _jsonl = null;
-            if (jsonl is not null)
-            {
-                try
-                {
-                    await jsonl.DisposeAsync().ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    _context.Host.Log($"收尾弹幕文件异常（{session.RoomDisplayName}）：{ex.Message}");
-                }
-            }
+            var written = await CloseDanmakuRecorderAsync($"收尾弹幕文件异常（{session.RoomDisplayName}）").ConfigureAwait(false);
 
             var recorder = _recorder;
             _recorder = null;
@@ -431,7 +406,6 @@ internal sealed class RecordingSessionWorker
             var endedAt = _context.Clock();
             var highlightCount = _context.HighlightTracker.Remove(Room.Platform, session.RoomId);
             var fileSize = mergeResult.FileSizeBytes;
-            var written = jsonl?.WrittenCount ?? 0;
 
             // 开播状态查询是异步 IO，必须在 lock 外完成。
             bool offline = false;
@@ -662,13 +636,13 @@ internal sealed class RecordingSessionWorker
 
     private void DetachDanmaku()
     {
-        var handle = _handle;
-        _handle = null;
+        var handle = Interlocked.Exchange(ref _handle, null);
         if (handle is null)
         {
             return;
         }
 
+        handle.MessagesReceived -= OnDanmakuBatch;
         try
         {
             handle.Dispose();
@@ -679,9 +653,39 @@ internal sealed class RecordingSessionWorker
         }
     }
 
+    /// <summary>
+    /// 统一释放弹幕句柄与伴随 .jsonl 录制器：先解绑事件再原子取出 _jsonl 释放，
+    /// 供启动失败清理、卡死分支与收尾路径复用，避免并发双重释放。
+    /// </summary>
+    private async Task<int> CloseDanmakuRecorderAsync(string contextLabel)
+    {
+        DetachDanmaku();
+
+        var jsonl = Interlocked.Exchange(ref _jsonl, null);
+        if (jsonl is not null)
+        {
+            try
+            {
+                await jsonl.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _context.Host.Log($"{contextLabel}：{ex.Message}");
+            }
+
+            var written = jsonl.WrittenCount;
+            if (written > 0)
+            {
+                Interlocked.Exchange(ref _closedJsonlWrittenCount, written);
+            }
+        }
+
+        return Volatile.Read(ref _closedJsonlWrittenCount);
+    }
+
     private void OnDanmakuBatch(IReadOnlyList<DanmakuMessage> batch)
     {
-        var jsonl = _jsonl;
+        var jsonl = Volatile.Read(ref _jsonl);
         if (jsonl is null)
         {
             return;
@@ -735,7 +739,7 @@ internal sealed class RecordingSessionWorker
         _context.HighlightTracker.UpdateAnchor(Session.Id, anchorUtc);
         try
         {
-            _jsonl?.UpdateAnchor(anchorUtc);
+            Volatile.Read(ref _jsonl)?.UpdateAnchor(anchorUtc);
         }
         catch (Exception ex)
         {
@@ -834,19 +838,7 @@ internal sealed class RecordingSessionWorker
                     }
 
                     _context.Host.Log($"录制进度超过 {StallTimeout.TotalSeconds:0} 秒无更新，判定流卡死，终止当前分段：{Session.RoomDisplayName}");
-                    var stalledJsonl = _jsonl;
-                    _jsonl = null;
-                    if (stalledJsonl is not null)
-                    {
-                        try
-                        {
-                            await stalledJsonl.DisposeAsync().ConfigureAwait(false);
-                        }
-                        catch (Exception ex)
-                        {
-                            _context.Host.Log($"卡死收尾弹幕文件异常：{ex.Message}");
-                        }
-                    }
+                    await CloseDanmakuRecorderAsync("卡死收尾弹幕文件异常").ConfigureAwait(false);
 
                     IFullStreamRecorder? stalledRecorder;
                     lock (_sync)
