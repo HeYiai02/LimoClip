@@ -89,6 +89,36 @@ public sealed class SegmentOffsetMapTests : IDisposable
     }
 
     [Fact]
+    public void TryMapOffset_SkippedGap_ReportsGapWhileMapOffsetSnapsToSeam()
+    {
+        // 第一段 0~10s，中间 10~20s 损坏被跳过，第三段 20~30s。
+        var map = SegmentOffsetMap.Create(
+            new[]
+            {
+                Segment(TimeSpan.Zero, TimeSpan.FromSeconds(10)),
+                Segment(TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(10)),
+            },
+            new[] { TimeSpan.Zero, TimeSpan.Zero });
+
+        Assert.True(map.TryMapOffset(TimeSpan.FromSeconds(5), out var inFirst, out var firstGap));
+        Assert.False(firstGap);
+        Assert.Equal(TimeSpan.FromSeconds(5), inFirst);
+
+        Assert.False(map.TryMapOffset(TimeSpan.FromSeconds(15), out var inGapMapped, out var middleGap));
+        Assert.True(middleGap);
+        Assert.Equal(TimeSpan.FromSeconds(10), inGapMapped);
+        Assert.Equal(TimeSpan.FromSeconds(10), map.MapOffset(TimeSpan.FromSeconds(15)));
+
+        Assert.True(map.TryMapOffset(TimeSpan.FromSeconds(24), out var inThird, out var thirdGap));
+        Assert.False(thirdGap);
+        Assert.Equal(TimeSpan.FromSeconds(14), inThird);
+
+        Assert.False(map.TryMapOffset(TimeSpan.FromSeconds(35), out var afterEnd, out var tailGap));
+        Assert.True(tailGap);
+        Assert.Equal(TimeSpan.FromSeconds(20), afterEnd);
+    }
+
+    [Fact]
     public void MapOffset_BeforeFirstSegment_ClampsToStart()
     {
         var map = SegmentOffsetMap.Create(

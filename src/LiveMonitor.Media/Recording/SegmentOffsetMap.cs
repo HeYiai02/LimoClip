@@ -92,9 +92,26 @@ public sealed record SegmentOffsetMap(
     /// </summary>
     public TimeSpan MapOffset(TimeSpan originalOffset)
     {
+        TryMapOffset(originalOffset, out var mappedOffset, out _);
+        return mappedOffset;
+    }
+
+    /// <summary>
+    /// 尝试把原始偏移换算到合并后的时间轴，并标明该偏移是否落在被跳过的分片空档中。
+    /// 落在有效分片内返回 true（<paramref name="isInSkippedGap"/> 为 false）；
+    /// 落在跳段空档（首段前 / 两段之间 / 末段后）时返回 false 且 <paramref name="isInSkippedGap"/> 为 true，
+    /// 同时 <paramref name="mappedOffset"/> 仍给出贴合接缝/边界的位置（供高能标记继续使用）。
+    /// </summary>
+    public bool TryMapOffset(
+        TimeSpan originalOffset,
+        out TimeSpan mappedOffset,
+        out bool isInSkippedGap)
+    {
         if (Segments.Count == 0)
         {
-            return originalOffset;
+            mappedOffset = originalOffset;
+            isInSkippedGap = false;
+            return true;
         }
 
         var seconds = Math.Max(0d, originalOffset.TotalSeconds);
@@ -109,24 +126,30 @@ public sealed record SegmentOffsetMap(
                     seconds - entry.OriginalStartSeconds - entry.TrimmedSeconds,
                     0d,
                     entry.ContentSeconds);
-                return TimeSpan.FromSeconds(entry.MergedStartSeconds + local);
+                mappedOffset = TimeSpan.FromSeconds(entry.MergedStartSeconds + local);
+                isInSkippedGap = false;
+                return true;
             }
         }
 
+        isInSkippedGap = true;
         if (seconds < Segments[0].OriginalStartSeconds)
         {
-            return TimeSpan.FromSeconds(Segments[0].MergedStartSeconds);
+            mappedOffset = TimeSpan.FromSeconds(Segments[0].MergedStartSeconds);
+            return false;
         }
 
         foreach (var entry in Segments)
         {
             if (entry.OriginalStartSeconds > seconds)
             {
-                return TimeSpan.FromSeconds(entry.MergedStartSeconds);
+                mappedOffset = TimeSpan.FromSeconds(entry.MergedStartSeconds);
+                return false;
             }
         }
 
-        return TimeSpan.FromSeconds(TotalContentSeconds);
+        mappedOffset = TimeSpan.FromSeconds(TotalContentSeconds);
+        return false;
     }
 
     /// <summary>毫秒偏移版本；四舍五入到毫秒并保证非负。</summary>

@@ -71,6 +71,7 @@ public static class SegmentOverlapPlanner
 
         var trims = new List<TimeSpan>(segments.Count);
         double? previousEnd = null;
+        double? previousStreamEnd = null;
 
         foreach (var segment in segments)
         {
@@ -80,18 +81,38 @@ public static class SegmentOverlapPlanner
             // 与真实播放位置存在偏差；墙钟起点配合实测时长能更准确地还原分片的播放位置。
             var start = segment.StartOffset?.TotalSeconds ?? segment.SourceTimelineStartSeconds;
 
+            var overlap = 0d;
             if (start is { } startSeconds && previousEnd is { } endSeconds)
             {
                 var restartedTimeline = startSeconds < TimelineRestartStartSeconds && endSeconds > 2.0;
                 if (!restartedTimeline)
                 {
-                    var overlap = endSeconds - startSeconds;
-                    if (overlap > MinimumTrimSeconds && durationSeconds > 0)
+                    overlap = endSeconds - startSeconds;
+                }
+            }
+
+            // 断流重连耗时较长时，墙钟偏移可能无重叠但 CDN 仍重发了前段尾部 GOP；
+            // 若输入流自身时间轴有效且连续，则补充用流内时间戳差兜底去重。
+            if (overlap <= MinimumTrimSeconds &&
+                segment.SourceTimelineStartSeconds is { } streamStart &&
+                previousStreamEnd is { } streamEnd &&
+                streamStart >= 0)
+            {
+                var restartedStream = streamStart < TimelineRestartStartSeconds && streamEnd > 2.0;
+                if (!restartedStream)
+                {
+                    var streamOverlap = streamEnd - streamStart;
+                    if (streamOverlap > overlap)
                     {
-                        var maxTrim = Math.Max(0d, durationSeconds - MinimumKeepDuration.TotalSeconds);
-                        trimSeconds = Math.Min(overlap, maxTrim);
+                        overlap = streamOverlap;
                     }
                 }
+            }
+
+            if (overlap > MinimumTrimSeconds && durationSeconds > 0)
+            {
+                var maxTrim = Math.Max(0d, durationSeconds - MinimumKeepDuration.TotalSeconds);
+                trimSeconds = Math.Min(overlap, maxTrim);
             }
 
             trims.Add(TimeSpan.FromSeconds(trimSeconds));
@@ -103,6 +124,15 @@ public static class SegmentOverlapPlanner
             else
             {
                 previousEnd = null;
+            }
+
+            if (segment.SourceTimelineStartSeconds is { } sourceStart && durationSeconds > 0)
+            {
+                previousStreamEnd = sourceStart + durationSeconds;
+            }
+            else
+            {
+                previousStreamEnd = null;
             }
         }
 

@@ -154,12 +154,14 @@ public sealed class ClipStudioViewModelTests
             {
                 "{\"type\":\"meta\",\"version\":1}",
                 "{\"type\":\"dm\",\"offsetMs\":500,\"uname\":\"甲\",\"text\":\"早段\"}",
-                "{\"type\":\"dm\",\"offsetMs\":1800,\"uname\":\"乙\",\"text\":\"断流后\"}"
+                "{\"type\":\"dm\",\"offsetMs\":1800,\"uname\":\"空档\",\"text\":\"断流空档内\"}",
+                "{\"type\":\"dm\",\"offsetMs\":2200,\"uname\":\"乙\",\"text\":\"断流后\"}"
             });
 
-            // 模拟两段合并：第一段 0~1.5s，第二段从墙钟 2s 才恢复（中间断流 0.5s），
-            // 合并时间轴里第二段内容前移 0.5s：原 1.8s → 合并后 1.3s... 这里按映射表精确算：
-            // seg0=1.5s、seg1 起点 2s → mergedStart1=1.5s，原 1.8s → 1.5 + (1.8-2) 夹到 0 → 1.5s。
+            // 模拟两段合并：第一段 0~1.5s，第二段从墙钟 2s 才恢复（中间断流 0.5s）：
+            // seg0=1.5s、seg1 起点 2s → mergedStart1=1.5s；
+            // 落在 1.5s~2.0s 空档内的弹幕（1800ms）过滤掉，第二段内的弹幕（2200ms）前移 0.5s → 1700ms；
+            // 高能事件（1800ms）继续贴合接缝（1500ms）方便跳转到断流位置。
             var offsetMap = SegmentOffsetMap.Create(
                 new[]
                 {
@@ -201,7 +203,9 @@ public sealed class ClipStudioViewModelTests
                     ((IClipExportHost)viewModel).DanmakuItems);
                 Assert.Equal(2, danmaku.Count);
                 Assert.Equal(500L, danmaku[0].OffsetMs);
-                Assert.Equal(1500L, danmaku[1].OffsetMs);
+                Assert.Equal("早段", danmaku[0].Text);
+                Assert.Equal(1700L, danmaku[1].OffsetMs);
+                Assert.Equal("断流后", danmaku[1].Text);
                 Assert.Equal(TimeSpan.FromMilliseconds(1500), viewModel.Highlights[0].Position);
                 Assert.Equal(TimeSpan.FromMilliseconds(1500), viewModel.HighlightMarkers[0].Position);
             }

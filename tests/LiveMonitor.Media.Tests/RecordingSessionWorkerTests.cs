@@ -93,6 +93,46 @@ public sealed class RecordingSessionWorkerTests
     }
 
     [Fact]
+    public async Task CaptureCurrentPart_AlignsStartOffsetToFirstFrameAnchor()
+    {
+        await using var harness = new WorkerHarness();
+        harness.SetLive();
+        var worker = harness.CreateWorker();
+        await worker.StartAsync();
+        worker.StartMonitoring();
+
+        // 录制在 T0 启动，首帧在 T0 + 3s 才到达（_anchorUtc = T0 + 3s），录 10s 后断流。
+        var firstPart = harness.Recorders[0];
+        harness.Clock.Advance(TimeSpan.FromSeconds(3));
+        var firstAnchor = harness.Clock.Now;
+        firstPart.RaiseAnchor(firstAnchor);
+        harness.Clock.Advance(TimeSpan.FromSeconds(10));
+        firstPart.RaiseProgress(TimeSpan.FromSeconds(10), 4096, 1200);
+        firstPart.RaiseExit(1, "cdn reset");
+
+        await RecordingManagerHarness.WaitUntilAsync(
+            () => harness.Recorders.Count >= 2 && worker.BuildLiveRecordingInfo().PartNumber == 2,
+            timeoutMilliseconds: 8000,
+            message: "等待第二段启动超时。");
+
+        // 第二段起流后过 2s（T0 + 15s）才收到首帧，再录 8s。
+        var secondPart = harness.Recorders[1];
+        harness.Clock.Advance(TimeSpan.FromSeconds(2));
+        var secondAnchor = harness.Clock.Now;
+        secondPart.RaiseAnchor(secondAnchor);
+        harness.Clock.Advance(TimeSpan.FromSeconds(8));
+        secondPart.RaiseProgress(TimeSpan.FromSeconds(8), 4096, 1200);
+
+        await worker.FinalizeAsync(requestedStop: true).WaitAsync(TimeSpan.FromSeconds(5));
+
+        var batch = Assert.Single(harness.Merger.Batches);
+        Assert.Equal(2, batch.Count);
+        Assert.Equal(TimeSpan.Zero, batch[0].StartOffset);
+        // 第二段起点应相对整场首帧锚点 firstAnchor 计算：secondAnchor - firstAnchor = 12s（而非相对 T0 的 15s）。
+        Assert.Equal(secondAnchor - firstAnchor, batch[1].StartOffset);
+    }
+
+    [Fact]
     public async Task BuildLiveRecordingInfo_ConcurrentReaders_StayConsistent()
     {
         await using var harness = new WorkerHarness();

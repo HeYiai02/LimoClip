@@ -101,4 +101,37 @@ public sealed class SegmentOverlapPlannerTests
         Assert.Equal(4.0, trims[1].TotalSeconds, 3);
         Assert.Equal(7.0, SegmentOverlapPlanner.ComputeContentDuration(segments).TotalSeconds, 3);
     }
+
+    [Fact]
+    public void ComputeStartTrims_WallClockNoOverlapButStreamPtsOverlaps_TrimsDuplicateGop()
+    {
+        // 断流重连耗时导致墙钟起点（12s）晚于上一段末尾（10s），但 CDN 从缓存 GOP 重发了 1.5s，
+        // 相邻两段的流内时间轴（100..110 与 108.5..116.5）连续有效且显示 1.5s 回退重叠。
+        var segments = new[]
+        {
+            new RecordedSegment("part1", TimeSpan.FromSeconds(10), 100.0, TimeSpan.Zero),
+            new RecordedSegment("part2", TimeSpan.FromSeconds(8), 108.5, TimeSpan.FromSeconds(12)),
+        };
+
+        var trims = SegmentOverlapPlanner.ComputeStartTrims(segments);
+
+        Assert.Equal(0.0, trims[0].TotalSeconds, 3);
+        Assert.Equal(1.5, trims[1].TotalSeconds, 3);
+        Assert.Equal(16.5, SegmentOverlapPlanner.ComputeContentDuration(segments).TotalSeconds, 3);
+    }
+
+    [Fact]
+    public void ComputeStartTrims_WallClockNoOverlapAndStreamPtsRestarted_DoesNotTrim()
+    {
+        // 墙钟无重叠，且流内时间轴从 0.2s 重启：不能误裁。
+        var segments = new[]
+        {
+            new RecordedSegment("part1", TimeSpan.FromSeconds(10), 100.0, TimeSpan.Zero),
+            new RecordedSegment("part2", TimeSpan.FromSeconds(8), 0.2, TimeSpan.FromSeconds(12)),
+        };
+
+        var trims = SegmentOverlapPlanner.ComputeStartTrims(segments);
+
+        Assert.Equal(0.0, trims[1].TotalSeconds, 3);
+    }
 }

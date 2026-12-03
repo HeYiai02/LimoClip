@@ -152,6 +152,7 @@ internal sealed class RecordingSessionWorker
     private DanmakuJsonlRecorder? _jsonl;
     private DanmakuSessionHandle? _handle;
     private DateTimeOffset _currentPartStartedAt;
+    private bool _currentPartAnchored;
     private TimeSpan _completedDuration;
     private long _completedSize;
     private TimeSpan _currentPartDuration;
@@ -265,10 +266,19 @@ internal sealed class RecordingSessionWorker
         {
             _currentPartPath = firstPartPath;
             _partIndex = 1;
+            _currentPartAnchored = false;
             _currentPartStartedAt = _context.Clock();
         }
 
         await _initialRecorder.StartAsync(_quality, firstPartPath, ct).ConfigureAwait(false);
+        lock (_sync)
+        {
+            // 若建连期间尚未收到首帧锚定，以起流完成时刻刷新起点，避免建连等待计入分片偏移。
+            if (!_currentPartAnchored)
+            {
+                _currentPartStartedAt = _context.Clock();
+            }
+        }
     }
 
     /// <summary>启动监控循环：进度心跳落库、卡死判定、断流自动续段与自然结束收尾。</summary>
@@ -571,7 +581,7 @@ internal sealed class RecordingSessionWorker
     {
         UnsubscribeRecorder();
 
-        Action<DateTimeOffset> anchor = OnAnchor;
+        Action<DateTimeOffset> anchor = anchorUtc => OnAnchor(recorder, anchorUtc);
         Action<TimeSpan, long, double> progress = OnProgress;
         Action<int, string?> exited = (exitCode, stderrTail) => OnRecorderExited(recorder, exitCode, stderrTail);
 
@@ -692,16 +702,34 @@ internal sealed class RecordingSessionWorker
         }
     }
 
-    private void OnAnchor(DateTimeOffset anchorUtc)
+    private void OnAnchor(IFullStreamRecorder recorder, DateTimeOffset anchorUtc)
     {
+        var propagateGlobalAnchor = false;
         lock (_sync)
         {
+            if (!ReferenceEquals(_subscribedRecorder, recorder))
+            {
+                return;
+            }
+
             if (_anchorUtc is null)
             {
                 _anchorUtc = anchorUtc;
                 Session.StartedAt = anchorUtc.UtcDateTime;
                 _lastProgressUtc = anchorUtc;
+                propagateGlobalAnchor = true;
             }
+
+            if (!_currentPartAnchored)
+            {
+                _currentPartAnchored = true;
+                _currentPartStartedAt = anchorUtc;
+            }
+        }
+
+        if (!propagateGlobalAnchor)
+        {
+            return;
         }
 
         _context.HighlightTracker.UpdateAnchor(Session.Id, anchorUtc);
@@ -962,6 +990,11 @@ internal sealed class RecordingSessionWorker
             try
             {
                 recorder = _context.RecorderFactory();
+                lock (_sync)
+                {
+                    _currentPartAnchored = false;
+                }
+
                 SubscribeRecorder(recorder);
                 await recorder.StartAsync(quality, partPath, token).ConfigureAwait(false);
                 lock (_sync)
@@ -977,7 +1010,10 @@ internal sealed class RecordingSessionWorker
                     _partFailures = 0;
                     _lastProgressUtc = _context.Clock();
                     _currentPartPath = partPath;
-                    _currentPartStartedAt = _context.Clock();
+                    if (!_currentPartAnchored)
+                    {
+                        _currentPartStartedAt = _context.Clock();
+                    }
                 }
 
                 _context.Host.NotifyStatus($"直播流中断，已开始第 {partNumber} 段续录：{Session.RoomDisplayName}");
@@ -1031,7 +1067,8 @@ internal sealed class RecordingSessionWorker
                 return;
             }
 
-            var offset = _currentPartStartedAt - _recordingStartUtc;
+            var baseline = _anchorUtc ?? _recordingStartUtc;
+            var offset = _currentPartStartedAt - baseline;
             if (offset < TimeSpan.Zero)
             {
                 offset = TimeSpan.Zero;
@@ -1047,6 +1084,7 @@ internal sealed class RecordingSessionWorker
             _currentPartDuration = TimeSpan.Zero;
             _currentPartSize = 0;
             _currentPartPath = null;
+            _currentPartAnchored = false;
         }
     }
 

@@ -17,6 +17,7 @@ internal static class ClipStudioPresentationLogic
 
     /// <summary>
     /// 把弹幕的原始偏移（相对录制起点）换算到合并视频时间轴；没有映射表时原样返回。
+    /// 落在被跳过分片空档里的弹幕予以过滤，避免集中在合并接缝处刷屏。
     /// </summary>
     public static IReadOnlyList<RecordedDanmakuItem> MapDanmakuOffsets(
         IReadOnlyList<RecordedDanmakuItem> items,
@@ -31,7 +32,14 @@ internal static class ClipStudioPresentationLogic
         var mapped = new List<RecordedDanmakuItem>(items.Count);
         foreach (var item in items)
         {
-            mapped.Add(item with { OffsetMs = offsetMap.MapOffsetMs(item.OffsetMs) });
+            var original = TimeSpan.FromMilliseconds(Math.Max(0L, item.OffsetMs));
+            if (!offsetMap.TryMapOffset(original, out var mappedOffset, out _))
+            {
+                continue;
+            }
+
+            var mappedMs = (long)Math.Round(mappedOffset.TotalMilliseconds, MidpointRounding.AwayFromZero);
+            mapped.Add(item with { OffsetMs = Math.Max(0L, mappedMs) });
         }
 
         return mapped;

@@ -529,4 +529,42 @@ public sealed class ClipStudioPresentationLogicTests
 
         Assert.Equal(TimeSpan.FromSeconds(18), projection.Position);
     }
+
+    [Fact]
+    public void MapDanmakuOffsets_WhenMiddleSegmentSkipped_DropsGapDanmakuInsteadOfPilingAtSeam()
+    {
+        // 段 0 [0, 10s]，段 1 [10, 20s] 损坏跳过，段 2 [20, 30s]。
+        var map = SegmentOffsetMap.Create(
+            new[]
+            {
+                new RecordedSegment("part0.mkv", TimeSpan.FromSeconds(10), null, TimeSpan.Zero),
+                new RecordedSegment("part2.mkv", TimeSpan.FromSeconds(10), null, TimeSpan.FromSeconds(20)),
+            },
+            new[] { TimeSpan.Zero, TimeSpan.Zero });
+
+        var items = new List<RecordedDanmakuItem>
+        {
+            new(5_000, "u1", "first-part", false, false),
+            new(12_000, "u2", "skipped-1", false, false),
+            new(15_000, "u3", "skipped-2", false, false),
+            new(18_000, "u4", "skipped-3", false, false),
+            new(24_000, "u5", "third-part", false, false),
+        };
+
+        var mapped = ClipStudioPresentationLogic.MapDanmakuOffsets(items, map);
+
+        Assert.Equal(2, mapped.Count);
+        Assert.Equal("first-part", mapped[0].Text);
+        Assert.Equal(5_000L, mapped[0].OffsetMs);
+        Assert.Equal("third-part", mapped[1].Text);
+        Assert.Equal(14_000L, mapped[1].OffsetMs);
+
+        // 高能标记继续贴合接缝（10s），方便用户跳转查看断流位置。
+        var projection = Assert.Single(ClipStudioPresentationLogic.ProjectHighlights(
+            new[] { Highlight(SessionStart.AddSeconds(15), offsetMs: 15_000) },
+            SessionStart,
+            TimeSpan.FromSeconds(20),
+            map));
+        Assert.Equal(TimeSpan.FromSeconds(10), projection.Position);
+    }
 }
