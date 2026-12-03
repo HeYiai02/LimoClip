@@ -175,9 +175,14 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         // 新一次加载立即顶掉上一次挂起的加载：旧加载迟到的超时/取消不得改写新一次加载的状态。
         var load = _loads.Begin("本地视频加载超时");
 
-        // 普通离线文件：退出 live 模式的 seek 上界限制。
+        // 普通离线文件：退出 live 模式的 seek 上界限制，并重置可能残留的 force-seekable 选项。
         _isLive = false;
         _liveSafeDuration = TimeSpan.Zero;
+        if (_context is { } existingContext)
+        {
+            ApplyForceSeekable(existingContext, enabled: false);
+        }
+
         await LoadAsyncCore(filePath, load, ct).ConfigureAwait(true);
     }
 
@@ -205,21 +210,7 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         {
             var context = EnsureContext();
             // 录制中的 mkv 仍在前端追加 cluster：强制按可 seek 处理，避免 seek 被直接拒绝。
-            try
-            {
-                context.SetOptionString("force-seekable", "yes");
-            }
-            catch
-            {
-                try
-                {
-                    context.SetPropertyFlag("force-seekable", true);
-                }
-                catch
-                {
-                    // 运行期不支持该选项时忽略：仍可用重载 + 轮询位置兜底。
-                }
-            }
+            ApplyForceSeekable(context, enabled: true);
 
             await LoadAsyncCore(filePath, load, ct).ConfigureAwait(true);
         }
@@ -268,6 +259,8 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
 
         // 新一次重载立即顶掉上一次挂起的重载：旧重载的超时不得把正在同步的播放器改写成失败态。
         var load = _loads.Begin("边录边剪同步重载超时");
+        // 重载期间停掉位置轮询，防止 loadfile 与 seek 之间 mpv 临时报 time-pos=0 把进度头与弹幕抢写归零。
+        _positionTimer.Stop();
         try
         {
             var context = EnsureContext();
@@ -280,7 +273,7 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
                 () => load.TryFail(new TimeoutException(load.TimeoutMessage)));
 
             await load.Task.ConfigureAwait(true);
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref _disposed) != 0 || !load.IsCurrent)
             {
                 return;
             }
@@ -310,9 +303,14 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
             else
             {
                 _paused = true;
-                SetState(previousState == ClipPlayerState.Ended ? ClipPlayerState.Ended : ClipPlayerState.Paused, null);
+                var restoredState = previousState == ClipPlayerState.Ended
+                    ? ClipPlayerState.Ended
+                    : ClipPlayerState.Paused;
+                SetState(restoredState, null);
+                DanmakuLayer.IsPaused = ClipPlaybackStateLogic.ShouldPauseDanmaku(restoredState);
             }
 
+            _positionTimer.Start();
             DurationChanged?.Invoke(this, EventArgs.Empty);
             PositionChanged?.Invoke(this, EventArgs.Empty);
         }
@@ -361,6 +359,7 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         try
         {
             var context = EnsureContext();
+            ApplyForceSeekable(context, _isLive);
 
             using (var renderCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
@@ -383,6 +382,7 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
             _duration = ReadDuration();
             _position = TimeSpan.Zero;
             _paused = true;
+            DanmakuLayer.IsPaused = ClipPlaybackStateLogic.ShouldPauseDanmaku(ClipPlayerState.Ready);
             _positionTimer.Start();
             SetState(ClipPlayerState.Ready, null);
             DurationChanged?.Invoke(this, EventArgs.Empty);
@@ -589,6 +589,25 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
 
     /// <summary>设置弹幕移动倍率（与播放倍速同步）。</summary>
     public void SetDanmakuPlaybackRate(double rate) => DanmakuLayer.PlaybackRate = rate;
+
+    private static void ApplyForceSeekable(MpvContext context, bool enabled)
+    {
+        try
+        {
+            context.SetOptionString("force-seekable", ClipPlaybackStateLogic.ForceSeekableOptionValue(enabled));
+        }
+        catch
+        {
+            try
+            {
+                context.SetPropertyFlag("force-seekable", enabled);
+            }
+            catch
+            {
+                // 运行期不支持该选项时忽略。
+            }
+        }
+    }
 
     private void ApplySpeed()
     {
@@ -878,7 +897,24 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         _loads.CancelPending();
         DanmakuLayer.Clear();
 
-        var context = Interlocked.Exchange(ref _context, null);
+        MpvContext? context;
+        lock (_gate)
+        {
+            context = _context;
+            _context = null;
+            if (context is not null)
+            {
+                context.StartFile -= OnStartFile;
+                context.FileLoaded -= OnFileLoaded;
+                context.EndFile -= OnEndFile;
+            }
+        }
+
+        StateChanged = null;
+        PositionChanged = null;
+        DurationChanged = null;
+        PlaybackCompleted = null;
+        PlaybackFailed = null;
 
         void DetachAndDispose()
         {

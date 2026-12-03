@@ -160,4 +160,25 @@ public sealed class ClipPlaybackStateLogicTests
         Assert.Equal("正在准备解码…", ClipPlaybackStateLogic.PreparingDetail);
         Assert.Equal("已取消加载", ClipPlaybackStateLogic.CancelledDetail);
     }
+
+    [Theory]
+    [InlineData(ClipPlayerState.Empty, true)]
+    [InlineData(ClipPlayerState.Loading, true)]
+    [InlineData(ClipPlayerState.Ready, true)]
+    [InlineData(ClipPlayerState.Playing, false)]
+    [InlineData(ClipPlayerState.Paused, true)]
+    [InlineData(ClipPlayerState.Ended, true)]
+    [InlineData(ClipPlayerState.Failed, true)]
+    public void ShouldPauseDanmaku_PausesInReadyAndAllNonPlayingStates(ClipPlayerState state, bool expected)
+    {
+        Assert.Equal(expected, ClipPlaybackStateLogic.ShouldPauseDanmaku(state));
+    }
+
+    [Theory]
+    [InlineData(true, "yes")]
+    [InlineData(false, "no")]
+    public void ForceSeekableOptionValue_ResetsToNoForOfflineFiles(bool isLive, string expected)
+    {
+        Assert.Equal(expected, ClipPlaybackStateLogic.ForceSeekableOptionValue(isLive));
+    }
 }

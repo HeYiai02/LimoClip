@@ -45,6 +45,12 @@ internal static class ClipPlaybackStateLogic
     /// <summary>只有播放中才能暂停。</summary>
     public static bool CanPause(ClipPlayerState state) => state == ClipPlayerState.Playing;
 
+    /// <summary>除正在播放外（含首帧 Ready、暂停与结束态），弹幕渲染层均应保持暂停。</summary>
+    public static bool ShouldPauseDanmaku(ClipPlayerState state) => state != ClipPlayerState.Playing;
+
+    /// <summary>边录边剪时强制可 seek，普通离线文件显式重置为 no 避免污染离线回放。</summary>
+    public static string ForceSeekableOptionValue(bool isLive) => isLive ? "yes" : "no";
+
     /// <summary>在结束态拖拽进度条后，状态回到暂停而不是继续播放。</summary>
     public static bool ShouldReturnToPausedAfterSeek(ClipPlayerState state) =>
         state == ClipPlayerState.Ended;
