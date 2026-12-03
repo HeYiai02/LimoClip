@@ -30,6 +30,7 @@ public sealed class WorkspacePlayerManager : IDisposable
     private readonly DispatcherTimer _dropTimer;
     private readonly object _gate = new();
     private readonly HashSet<string> _autoCompactPanes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _downgradedMaxHeights = new(StringComparer.Ordinal);
     private readonly Func<GpuLoadSnapshot>? _gpuLoad;
     private static readonly TimeSpan OfflinePollDelay = TimeSpan.FromSeconds(60);
     private bool _disposed;
@@ -73,14 +74,22 @@ public sealed class WorkspacePlayerManager : IDisposable
 
         if (tile.PlayerView is { } existing)
         {
-            _playerByPane[tile.PaneId] = existing;
+            lock (_gate)
+            {
+                _playerByPane[tile.PaneId] = existing;
+            }
+
             return existing;
         }
 
         var player = _createPlayer();
         WirePlayer(tile, player);
         tile.PlayerView = player;
-        _playerByPane[tile.PaneId] = player;
+        lock (_gate)
+        {
+            _playerByPane[tile.PaneId] = player;
+        }
+
         return player;
     }
 
@@ -110,10 +119,26 @@ public sealed class WorkspacePlayerManager : IDisposable
         }
 
         oldTile.PlayerView = null;
-        _playerByPane.Remove(oldTile.PaneId);
+        lock (_gate)
+        {
+            _playerByPane.Remove(oldTile.PaneId);
+            _playerByPane[newTile.PaneId] = newPlayer;
+            if (!string.Equals(oldTile.PaneId, newTile.PaneId, StringComparison.Ordinal))
+            {
+                if (_autoCompactPanes.Remove(oldTile.PaneId))
+                {
+                    _autoCompactPanes.Add(newTile.PaneId);
+                }
+
+                if (_downgradedMaxHeights.Remove(oldTile.PaneId, out var maxHeight))
+                {
+                    _downgradedMaxHeights[newTile.PaneId] = maxHeight;
+                }
+            }
+        }
+
         oldPlayer.Dispose();
         newTile.PlayerView = newPlayer;
-        _playerByPane[newTile.PaneId] = newPlayer;
         return true;
     }
 
@@ -124,7 +149,11 @@ public sealed class WorkspacePlayerManager : IDisposable
         {
             if (player.State == PlayerState.Playing)
             {
-                _retryCounts.Remove(tile.PaneId);
+                lock (_gate)
+                {
+                    _retryCounts.Remove(tile.PaneId);
+                }
+
                 CancelRetryDelay(tile.PaneId);
                 CancelOfflinePoll(tile.PaneId);
             }
@@ -209,9 +238,17 @@ public sealed class WorkspacePlayerManager : IDisposable
                 return;
             }
 
-            _statuses[tile.PaneId] = status;
-            _dropBaselines.Remove(tile.PaneId);
-            var quality = ChooseQuality(status, ViewHeight(player), ActiveRoomCount);
+            int activeRoomCount;
+            lock (_gate)
+            {
+                _statuses[tile.PaneId] = status;
+                _dropBaselines.Remove(tile.PaneId);
+                _downgradedMaxHeights.Remove(tile.PaneId);
+                _autoCompactPanes.Remove(tile.PaneId);
+                activeRoomCount = CountActiveRoomsLocked();
+            }
+
+            var quality = ChooseQuality(status, ViewHeight(player), activeRoomCount);
             if (quality is null)
             {
                 player.ShowOffline("没有可用画质");
@@ -249,7 +286,7 @@ public sealed class WorkspacePlayerManager : IDisposable
         }
     }
 
-    private int ActiveRoomCount => _statuses.Values.Count(status => status.IsLive);
+    private int CountActiveRoomsLocked() => _statuses.Values.Count(status => status.IsLive);
 
     private static StreamQuality? ChooseQuality(RoomStatus status, double height, int activeRoomCount)
         => QualityPolicy.Choose(status, height, activeRoomCount);
@@ -259,7 +296,7 @@ public sealed class WorkspacePlayerManager : IDisposable
 
     private void ScheduleQualityCheck(RoomTileViewModel tile, IWorkspacePlayer player)
     {
-        if (_disposed || player.State != PlayerState.Playing || !_statuses.ContainsKey(tile.PaneId))
+        if (_disposed || player.State != PlayerState.Playing)
         {
             return;
         }
@@ -267,6 +304,11 @@ public sealed class WorkspacePlayerManager : IDisposable
         CancellationTokenSource cts;
         lock (_gate)
         {
+            if (!_statuses.ContainsKey(tile.PaneId))
+            {
+                return;
+            }
+
             if (_qualityDebounces.Remove(tile.PaneId, out var previous))
             {
                 previous.Cancel();
@@ -303,17 +345,73 @@ public sealed class WorkspacePlayerManager : IDisposable
         });
     }
 
-    private async Task ApplyQualityAsync(RoomTileViewModel tile, IWorkspacePlayer player)
+    internal Task ApplyQualityAsync(RoomTileViewModel tile, IWorkspacePlayer player)
+        => ApplyQualityCoreAsync(tile, player);
+
+    internal Task DowngradeForTestAsync(string paneId, IWorkspacePlayer player, RoomStatus status)
+        => DowngradeAsync(paneId, player, status);
+
+    internal void SetRoomStatusForTest(string paneId, RoomStatus status)
     {
-        if (_disposed || player.State != PlayerState.Playing ||
-            !_statuses.TryGetValue(tile.PaneId, out var status) || !status.IsLive)
+        lock (_gate)
+        {
+            _statuses[paneId] = status;
+        }
+    }
+
+    internal void InspectDropsNow() => InspectDrops();
+
+    private async Task ApplyQualityCoreAsync(RoomTileViewModel tile, IWorkspacePlayer player)
+    {
+        if (_disposed || player.State != PlayerState.Playing)
         {
             return;
         }
 
-        player.SetCompactMode(_adaptiveCompact);
-        var target = ChooseQuality(status, ViewHeight(player), ActiveRoomCount);
-        if (target is null || player.CurrentQuality?.Id == target.Id)
+        RoomStatus? status;
+        int activeRoomCount;
+        bool shouldCompact;
+        bool adaptiveDegraded;
+        int? downgradedMaxHeight;
+        lock (_gate)
+        {
+            if (!_statuses.TryGetValue(tile.PaneId, out status) || !status.IsLive)
+            {
+                return;
+            }
+
+            activeRoomCount = CountActiveRoomsLocked();
+            shouldCompact = _adaptiveCompact || _autoCompactPanes.Contains(tile.PaneId);
+            adaptiveDegraded = _adaptiveQualityDegraded;
+            downgradedMaxHeight = _downgradedMaxHeights.TryGetValue(tile.PaneId, out var cap)
+                ? cap
+                : null;
+        }
+
+        // 不得覆盖单窗格因丢帧触发的 15fps 保护态。
+        player.SetCompactMode(shouldCompact);
+        var target = ChooseQuality(status, ViewHeight(player), activeRoomCount);
+        if (target is null)
+        {
+            return;
+        }
+
+        // 全局 GPU 自适应降级或单窗格处于丢帧降级保护期内，不允许 SizeChanged 把清晰度升回高于降级上限的档位。
+        var heightCap = ResolveDowngradedHeightCap(downgradedMaxHeight, adaptiveDegraded, player.CurrentQuality);
+        if (heightCap is { } maxAllowed && target.Height > maxAllowed)
+        {
+            target = status.AvailableQualities
+                .Where(quality => quality.Height > 0 && quality.Height <= maxAllowed)
+                .OrderByDescending(quality => quality.Height)
+                .ThenByDescending(quality => quality.Fps)
+                .FirstOrDefault();
+            if (target is null)
+            {
+                return;
+            }
+        }
+
+        if (player.CurrentQuality?.Id == target.Id)
         {
             return;
         }
@@ -326,6 +424,22 @@ public sealed class WorkspacePlayerManager : IDisposable
         {
             // 切档失败保留当前流，下一轮巡检/尺寸变化会再试。
         }
+    }
+
+    private static int? ResolveDowngradedHeightCap(
+        int? paneCapHeight,
+        bool adaptiveQualityDegraded,
+        StreamQuality? currentQuality)
+    {
+        int? cap = paneCapHeight is > 0 ? paneCapHeight : null;
+        if (adaptiveQualityDegraded && currentQuality is { Height: > 0 })
+        {
+            cap = cap is { } existing
+                ? Math.Min(existing, currentQuality.Height)
+                : currentQuality.Height;
+        }
+
+        return cap;
     }
 
     private void ScheduleOfflinePoll(RoomTileViewModel tile, bool force = false)
@@ -391,20 +505,34 @@ public sealed class WorkspacePlayerManager : IDisposable
         UpdateAdaptiveLoad();
 
         var now = DateTimeOffset.UtcNow;
-        foreach (var (paneId, player) in _playerByPane.ToArray())
+        KeyValuePair<string, IWorkspacePlayer>[] players;
+        lock (_gate)
         {
-            if (player.State != PlayerState.Playing || !_statuses.TryGetValue(paneId, out var status) || !status.IsLive)
+            players = _playerByPane.ToArray();
+        }
+
+        foreach (var (paneId, player) in players)
+        {
+            RoomStatus? status;
+            lock (_gate)
             {
-                _dropBaselines.Remove(paneId);
-                continue;
+                if (player.State != PlayerState.Playing || !_statuses.TryGetValue(paneId, out status) || !status.IsLive)
+                {
+                    _dropBaselines.Remove(paneId);
+                    continue;
+                }
             }
 
             var metrics = player.GetHealthMetrics();
             var drops = DropGuardPolicy.TotalDroppedFrames(metrics);
-            if (!_dropBaselines.TryGetValue(paneId, out var baseline))
+            DropBaseline? baseline;
+            lock (_gate)
             {
-                _dropBaselines[paneId] = new DropBaseline(drops, now, 0);
-                continue;
+                if (!_dropBaselines.TryGetValue(paneId, out baseline))
+                {
+                    _dropBaselines[paneId] = new DropBaseline(drops, now, 0);
+                    continue;
+                }
             }
 
             var elapsed = (now - baseline.SampledAt).TotalSeconds;
@@ -424,12 +552,19 @@ public sealed class WorkspacePlayerManager : IDisposable
 
             if (DropGuardPolicy.ShouldDowngrade(badCycles))
             {
-                _dropBaselines.Remove(paneId);
+                lock (_gate)
+                {
+                    _dropBaselines.Remove(paneId);
+                }
+
                 _ = DowngradeAsync(paneId, player, status);
                 continue;
             }
 
-            _dropBaselines[paneId] = new DropBaseline(drops, now, badCycles);
+            lock (_gate)
+            {
+                _dropBaselines[paneId] = new DropBaseline(drops, now, badCycles);
+            }
         }
     }
 
@@ -448,6 +583,16 @@ public sealed class WorkspacePlayerManager : IDisposable
             try
             {
                 await player.SwitchQualityAsync(lower);
+                if (lower.Height > 0)
+                {
+                    lock (_gate)
+                    {
+                        _downgradedMaxHeights[paneId] = _downgradedMaxHeights.TryGetValue(paneId, out var existing)
+                            ? Math.Min(existing, lower.Height)
+                            : lower.Height;
+                    }
+                }
+
                 return;
             }
             catch (Exception)
@@ -457,7 +602,16 @@ public sealed class WorkspacePlayerManager : IDisposable
         }
 
         player.SetCompactMode(true);
-        _autoCompactPanes.Add(paneId);
+        lock (_gate)
+        {
+            _autoCompactPanes.Add(paneId);
+            if (current.Height > 0)
+            {
+                _downgradedMaxHeights[paneId] = _downgradedMaxHeights.TryGetValue(paneId, out var existing)
+                    ? Math.Min(existing, current.Height)
+                    : current.Height;
+            }
+        }
     }
 
     /// <summary>
@@ -524,10 +678,19 @@ public sealed class WorkspacePlayerManager : IDisposable
             _adaptiveCompact = true;
             _pressureCycles = 0;
             _healthyCycles = 0;
-            foreach (var (paneId, player) in _playerByPane.ToArray())
+            KeyValuePair<string, IWorkspacePlayer>[] players;
+            lock (_gate)
+            {
+                players = _playerByPane.ToArray();
+            }
+
+            foreach (var (paneId, player) in players)
             {
                 player.SetCompactMode(true);
-                _autoCompactPanes.Add(paneId);
+                lock (_gate)
+                {
+                    _autoCompactPanes.Add(paneId);
+                }
             }
 
             return;
@@ -543,12 +706,22 @@ public sealed class WorkspacePlayerManager : IDisposable
 
     private async Task DowngradeAllForLoadAsync()
     {
-        foreach (var (paneId, player) in _playerByPane.ToArray())
+        KeyValuePair<string, IWorkspacePlayer>[] players;
+        lock (_gate)
         {
-            if (player.State != PlayerState.Playing ||
-                !_statuses.TryGetValue(paneId, out var status) || !status.IsLive)
+            players = _playerByPane.ToArray();
+        }
+
+        foreach (var (paneId, player) in players)
+        {
+            RoomStatus? status;
+            lock (_gate)
             {
-                continue;
+                if (player.State != PlayerState.Playing ||
+                    !_statuses.TryGetValue(paneId, out status) || !status.IsLive)
+                {
+                    continue;
+                }
             }
 
             await DowngradeAsync(paneId, player, status).ConfigureAwait(true);
@@ -562,26 +735,46 @@ public sealed class WorkspacePlayerManager : IDisposable
         _pressureCycles = 0;
         _healthyCycles = 0;
 
-        foreach (var paneId in _autoCompactPanes.ToArray())
+        List<IWorkspacePlayer> compactPlayers;
+        KeyValuePair<string, IWorkspacePlayer>[] allPlayers;
+        lock (_gate)
         {
-            if (_playerByPane.TryGetValue(paneId, out var player))
+            compactPlayers = new List<IWorkspacePlayer>(_autoCompactPanes.Count);
+            foreach (var paneId in _autoCompactPanes)
             {
-                player.SetCompactMode(false);
+                if (_playerByPane.TryGetValue(paneId, out var player))
+                {
+                    compactPlayers.Add(player);
+                }
             }
+
+            _autoCompactPanes.Clear();
+            _downgradedMaxHeights.Clear();
+            allPlayers = _playerByPane.ToArray();
         }
 
-        _autoCompactPanes.Clear();
+        foreach (var player in compactPlayers)
+        {
+            player.SetCompactMode(false);
+        }
 
         // 解除压缩后把画质升回当前布局尺寸对应的策略目标；切换失败保持现状。
-        foreach (var (paneId, player) in _playerByPane.ToArray())
+        foreach (var (paneId, player) in allPlayers)
         {
-            if (player.State != PlayerState.Playing ||
-                !_statuses.TryGetValue(paneId, out var status) || !status.IsLive)
+            RoomStatus? status;
+            int activeRoomCount;
+            lock (_gate)
             {
-                continue;
+                if (player.State != PlayerState.Playing ||
+                    !_statuses.TryGetValue(paneId, out status) || !status.IsLive)
+                {
+                    continue;
+                }
+
+                activeRoomCount = CountActiveRoomsLocked();
             }
 
-            var target = ChooseQuality(status, ViewHeight(player), ActiveRoomCount);
+            var target = ChooseQuality(status, ViewHeight(player), activeRoomCount);
             if (target is null || player.CurrentQuality?.Id == target.Id)
             {
                 continue;
@@ -600,9 +793,10 @@ public sealed class WorkspacePlayerManager : IDisposable
 
     public void Stop(string paneId)
     {
-        _autoCompactPanes.Remove(paneId);
         lock (_gate)
         {
+            _autoCompactPanes.Remove(paneId);
+            _downgradedMaxHeights.Remove(paneId);
             if (_starts.Remove(paneId, out var cts))
             {
                 cts.Cancel();
@@ -658,11 +852,12 @@ public sealed class WorkspacePlayerManager : IDisposable
 
         _disposed = true;
         _dropTimer.Stop();
-        _autoCompactPanes.Clear();
 
         IWorkspacePlayer[] trackedPlayers;
         lock (_gate)
         {
+            _autoCompactPanes.Clear();
+            _downgradedMaxHeights.Clear();
             foreach (var cts in _starts.Values
                          .Concat(_offlinePolls.Values)
                          .Concat(_qualityDebounces.Values)
@@ -779,6 +974,7 @@ public sealed class WorkspacePlayerManager : IDisposable
             await Task.Delay(ReconnectPolicy.DelayForAttempt(attempt), cts.Token).ConfigureAwait(false);
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
+                bool shouldStart;
                 lock (_gate)
                 {
                     if (!_retryDelays.TryGetValue(tile.PaneId, out var current) ||
@@ -788,9 +984,10 @@ public sealed class WorkspacePlayerManager : IDisposable
                     }
 
                     _retryDelays.Remove(tile.PaneId);
+                    shouldStart = !_disposed && _playerByPane.ContainsKey(tile.PaneId);
                 }
 
-                if (!_disposed && _playerByPane.ContainsKey(tile.PaneId))
+                if (shouldStart)
                 {
                     _ = StartAsync(tile);
                 }
@@ -817,9 +1014,17 @@ public sealed class WorkspacePlayerManager : IDisposable
 
     private void ScheduleFailureRecheck(RoomTileViewModel tile)
     {
-        if (_disposed || !_playerByPane.ContainsKey(tile.PaneId))
+        if (_disposed)
         {
             return;
+        }
+
+        lock (_gate)
+        {
+            if (!_playerByPane.ContainsKey(tile.PaneId))
+            {
+                return;
+            }
         }
 
         // 连续重连失败后不显示“未开播”（主播可能仍在播，只是本机网络到 CDN 不稳），

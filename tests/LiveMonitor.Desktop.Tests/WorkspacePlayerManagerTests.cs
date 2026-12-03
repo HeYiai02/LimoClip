@@ -227,6 +227,101 @@ public sealed class WorkspacePlayerManagerTests
         });
     }
 
+    [Fact]
+    public async Task SizeChanged_WhileAdaptiveDegradedOrDropProtected_DoesNotUpgradeBackToOriginalQuality()
+    {
+        await ViewModelTestHarness.RunServicesAsync(TestClassName, async context =>
+        {
+            var highLoad = new GpuLoadSnapshot(95, 90);
+            var gpuLoad = GpuLoadSnapshot.Empty;
+            var factory = new FakePlayerFactory();
+            using var manager = new WorkspacePlayerManager(context.Services, factory.Create, () => gpuLoad);
+
+            var tile = CreateTile("pane-drop");
+            var player = Assert.IsType<FakeWorkspacePlayer>(manager.EnsurePlayer(tile));
+            // 模拟大窗格（高度 900），策略正常会选 1080P 原画。
+            player.View!.Height = 900;
+            player.View.Arrange(new Avalonia.Rect(0, 0, 1600, 900));
+
+            var q1080 = new StreamQuality("1080p", "原画", 1080, 60, "https://example.com/1080", new Dictionary<string, string>());
+            var q720 = new StreamQuality("720p", "高清", 720, 60, "https://example.com/720", new Dictionary<string, string>());
+            var q480 = new StreamQuality("480p", "标清", 480, 30, "https://example.com/480", new Dictionary<string, string>());
+            var status = new RoomStatus("1001", PlatformType.Bilibili, "标题", "主播", true, [q1080, q720, q480]);
+            manager.SetRoomStatusForTest(tile.PaneId, status);
+            await player.PlayAsync(q1080);
+
+            // 1. 单窗格丢帧降档到 720P 后，SizeChanged 触发 ApplyQualityAsync 不得把画质升回 1080P。
+            await manager.DowngradeForTestAsync(tile.PaneId, player, status);
+            Assert.Equal("720p", player.CurrentQuality?.Id);
+
+            await manager.ApplyQualityAsync(tile, player);
+            Assert.Equal("720p", player.CurrentQuality?.Id);
+
+            // 2. 继续降到 480P 再触发一次进入单窗格 15fps 保护态后，ApplyQualityAsync 不得清除 15fps 紧凑模式。
+            await manager.DowngradeForTestAsync(tile.PaneId, player, status);
+            Assert.Equal("480p", player.CurrentQuality?.Id);
+            await manager.DowngradeForTestAsync(tile.PaneId, player, status);
+            Assert.True(player.IsCompact);
+
+            await manager.ApplyQualityAsync(tile, player);
+            Assert.Equal("480p", player.CurrentQuality?.Id);
+            Assert.True(player.IsCompact, "SizeChanged 防抖回调不得清除单窗格丢帧触发的 15fps 保护态。");
+
+            // 3. 全局 GPU 持续高压进入自适应降级后，新窗格即使在大窗高度也不得升回 1080P。
+            var adaptiveTile = CreateTile("pane-gpu");
+            var adaptivePlayer = Assert.IsType<FakeWorkspacePlayer>(manager.EnsurePlayer(adaptiveTile));
+            adaptivePlayer.View!.Height = 900;
+            adaptivePlayer.View.Arrange(new Avalonia.Rect(0, 0, 1600, 900));
+            manager.SetRoomStatusForTest(adaptiveTile.PaneId, status);
+            await adaptivePlayer.PlayAsync(q1080);
+
+            gpuLoad = highLoad;
+            for (var i = 0; i < AdaptiveQualityPolicy.PressureCyclesBeforeCompact + AdaptiveQualityPolicy.PressureCyclesBeforeQualityDowngrade; i++)
+            {
+                manager.InspectDropsNow();
+            }
+
+            // 等待异步降档落到 720P。
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            while (adaptivePlayer.CurrentQuality?.Id != "720p" && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.Equal("720p", adaptivePlayer.CurrentQuality?.Id);
+
+            await manager.ApplyQualityAsync(adaptiveTile, adaptivePlayer);
+            Assert.Equal("720p", adaptivePlayer.CurrentQuality?.Id);
+        });
+    }
+
+    [Fact]
+    public async Task StateChanged_FromBackgroundThreads_ConcurrentlyWithEnsureAndStop_DoesNotThrow()
+    {
+        await ViewModelTestHarness.RunServicesAsync(TestClassName, async context =>
+        {
+            var factory = new FakePlayerFactory();
+            using var manager = new WorkspacePlayerManager(context.Services, factory.Create);
+            var tiles = Enumerable.Range(0, 8).Select(i => CreateTile($"pane-mt-{i}")).ToArray();
+            var players = tiles.Select(tile => Assert.IsType<FakeWorkspacePlayer>(manager.EnsurePlayer(tile))).ToArray();
+
+            var tasks = Enumerable.Range(0, 8).Select(index => Task.Run(() =>
+            {
+                var tile = tiles[index];
+                var player = players[index];
+                for (var round = 0; round < 50; round++)
+                {
+                    player.State = PlayerState.Playing;
+                    player.RaiseStateChanged();
+                    manager.Stop(tile.PaneId);
+                    manager.EnsurePlayer(tile);
+                }
+            })).ToArray();
+
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10));
+        });
+    }
+
     private static RoomTileViewModel CreateTile(string paneId) => new(paneId, null);
 
     private sealed class FakePlayerFactory
@@ -270,6 +365,8 @@ public sealed class WorkspacePlayerManagerTests
 
         public bool IsPaused { get; private set; }
 
+        public bool IsCompact { get; private set; }
+
         public bool DanmakuMasterEnabled { get; set; } = true;
 
         public bool DanmakuStickersEnabled { get; set; } = true;
@@ -287,6 +384,8 @@ public sealed class WorkspacePlayerManagerTests
 #pragma warning restore CS0067
 
         public void SetSession(object? session) => Session = session;
+
+        public void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
 
         public Task PlayAsync(StreamQuality quality, CancellationToken ct = default)
         {
@@ -321,6 +420,7 @@ public sealed class WorkspacePlayerManagerTests
 
         public void SetCompactMode(bool enabled)
         {
+            IsCompact = enabled;
         }
 
         public PlayerHealthMetrics GetHealthMetrics() => PlayerHealthMetrics.Empty;
