@@ -5,7 +5,7 @@
 - LimoClip：Windows 桌面直播监控 / 录制 / 剪辑应用，技术栈 .NET 8 + Avalonia 11 + libmpv + 插件式平台适配（Bilibili / 斗鱼 / 抖音 / 自定义清流）。
 - 解决方案：`LiveMonitor.sln`（`src/` 产品工程，`tests/` 五套 xUnit 测试）。
 - 架构说明：`ARCHITECTURE.md`；人工冒烟清单：`docs/qa-smoke-checklist.md`。
-- 当前交接状态与下一步路线图：`HANDOFF.md`；正在执行的深度 Code Review 修复清单：`docs/LimoClip 深度 Code Review 修复与回归测试清单.md`（PR1 已完成，PR2 / PR3 待做）。
+- 当前交接状态与下一步路线图：`HANDOFF.md`；正在执行的深度 Code Review 修复清单：`docs/LimoClip 深度 Code Review 修复与回归测试清单.md`（PR1 与 PR2 已完成，PR3 待做）。
 
 ## 构建与测试（重要：本机没有全局 dotnet）
 
@@ -23,7 +23,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 test 
 - 环境变量的作用：`DOTNET_ROOT=<解析到的 SDK 目录>`、`DOTNET_CLI_HOME=.dotnet-home`、`NUGET_PACKAGES=.nuget/packages`、`TEMP/TMP/APPDATA/LOCALAPPDATA` 都指到仓库内目录；否则 MSBuild 会因系统临时目录不可写报 `MSB1025`。
 - 离线构建：NuGet 包已还原在 `.nuget/packages`（`--no-restore` 即可编译）。**禁止新增 NuGet 包**，会破坏离线还原；确需新依赖先与维护者确认。
 - 第三方二进制（libmpv / yt-dlp / ffmpeg）在 `tools/`，不进 Git：`tools/ffmpeg/ffmpeg.exe` 是否存在决定大量媒体测试是否真跑（缺失时用例直接 `return`，xUnit 仍记 Passed）。CI 使用 `scripts/fetch-tools.ps1 -WithFfmpeg`。
-- 测试基线（PR1 交付时，Release）：5 套共 **3324 通过 / 0 失败** —— Danmaku 125、Platforms 889、Media 290、Data 38、Desktop 1982（Desktop 约 1.5 min）。
+- 测试基线（PR1 + PR2 + 过期 Cookie 降级交付时，Release）：5 套共 **3383 通过 / 0 失败** —— Danmaku 126、Platforms 902、Media 309、Data 38、Desktop 2008（Desktop 约 1.5–2 min）。
 - 只跑单项目 / 单测类更快：
 
 ```powershell
@@ -54,4 +54,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 test 
 
 ## 交接
 
-`HANDOFF.md` 记录了 PR1（8 项 P0）的完成内容、未提交改动清单、红绿验证证据、关键实现决策和 PR2 / PR3 起点。接手前先读它。
+`HANDOFF.md` 记录了 PR1（8 项 P0）、PR2（12 项 P1）与多平台过期 Cookie 降级修复的完成内容、关键实现决策、冒烟清单与 PR3 起点。接手前先读它。
