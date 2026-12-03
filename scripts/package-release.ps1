@@ -22,6 +22,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$DevDotnet = Join-Path $PSScriptRoot "dev-dotnet.ps1"
 $DesktopProject = Join-Path $RepoRoot "src\LiveMonitor.Desktop\LiveMonitor.Desktop.csproj"
 $ToolsDir = Join-Path $RepoRoot "tools"
 $ArtifactsRoot = Join-Path $RepoRoot "artifacts"
@@ -29,6 +30,16 @@ $PackageName = "LimoClip-$Version-$Runtime"
 $PublishDir = Join-Path $ArtifactsRoot $PackageName
 $ZipPath = Join-Path $ArtifactsRoot "$PackageName.zip"
 $HashPath = Join-Path $ArtifactsRoot "SHA256SUMS.txt"
+
+function Invoke-Dotnet {
+    param([string[]]$DotnetArgs)
+    if (Test-Path -LiteralPath $DevDotnet) {
+        # 通过 powershell -File 调用 dev-dotnet.ps1，避免 -o 等参数被 PowerShell 公共参数绑定器拦截。
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $DevDotnet @DotnetArgs
+    } else {
+        & dotnet @DotnetArgs
+    }
+}
 
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  LimoClip Release Packager ($Version)" -ForegroundColor Cyan
@@ -59,7 +70,7 @@ if (-not $SkipTests) {
     Write-Host "`n[1/5] 运行全量单元测试..." -ForegroundColor Yellow
     Push-Location $RepoRoot
     try {
-        dotnet test LiveMonitor.sln -c $Configuration --nologo
+        Invoke-Dotnet @('test', 'LiveMonitor.sln', '-c', $Configuration, '--nologo')
         if ($LASTEXITCODE -ne 0) { throw "单元测试未通过，已中止打包。" }
     }
     finally {
@@ -76,17 +87,19 @@ if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 New-Item -ItemType Directory -Path $PublishDir -Force | Out-Null
 
 $AssemblyVersion = $Version.TrimStart('v', 'V').Split('-')[0]
-dotnet publish $DesktopProject `
-    -c $Configuration `
-    -r $Runtime `
-    --self-contained true `
-    -o $PublishDir `
-    -p:PublishSingleFile=false `
-    -p:DebugType=None `
-    -p:DebugSymbols=false `
-    -p:InformationalVersion=$Version `
-    -p:Version=$AssemblyVersion `
-    --nologo
+Invoke-Dotnet @(
+    'publish', $DesktopProject,
+    '-c', $Configuration,
+    '-r', $Runtime,
+    '--self-contained', 'true',
+    '--output', $PublishDir,
+    '-p:PublishSingleFile=false',
+    '-p:DebugType=None',
+    '-p:DebugSymbols=false',
+    "-p:InformationalVersion=$Version",
+    "-p:Version=$AssemblyVersion",
+    '--nologo'
+)
 
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败。" }
 

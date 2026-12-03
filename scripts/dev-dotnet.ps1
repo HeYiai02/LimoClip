@@ -8,10 +8,8 @@
 # 背景：Antigravity IDE 的命令执行环境在个别工作区目录里无法加载/启动位于该目录内的 exe
 # （coreclr.dll 报 0x8007045A、ffmpeg/testhost 报 0xC0000142）；把仓库搬到正常目录后仓库内 .dotnet 即可用，
 # C 盘投放副本只作为兜底。详见 AGENTS.md「构建与测试」。
-param(
-    [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]] $RemainingArgs
-)
+# 使用内置 $args 透传全部参数，不声明 [Parameter(...)]，避免 -o / -v / -d 等短选项被 PowerShell 公共参数拦截。
+$RemainingArgs = $args
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
