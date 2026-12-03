@@ -41,14 +41,15 @@ jobs:
           restore-keys: |
             nuget-win-
 
-      # tools/ 存放 libmpv、yt-dlp、ffmpeg 等第三方二进制，体积大且不进 Git；
-      # Key 带上 fetch-tools.ps1 的哈希：脚本升级（URL/版本变化）时自动失效重拉。
+      # tools/ 存放 libmpv、yt-dlp、ffmpeg 等第三方二进制（不进 Git）与受 Git 跟踪的 cacert.crt；
+      # Key 带上 fetch-tools.ps1 与 tools/cacert.crt 的哈希：脚本升级或证书更新时自动失效重拉，
+      # 防止旧缓存解压覆盖最新证书。
       - name: Cache tools
         id: tools-cache
         uses: actions/cache@v4
         with:
           path: tools
-          key: tools-win-${{ hashFiles('scripts/fetch-tools.ps1') }}
+          key: tools-win-${{ hashFiles('scripts/fetch-tools.ps1', 'tools/cacert.crt') }}
 
       - name: Fetch tools (libmpv / yt-dlp / ffmpeg)
         if: steps.tools-cache.outputs.cache-hit != 'true'
@@ -72,7 +73,7 @@ jobs:
         run: dotnet build LiveMonitor.sln -c Release --no-restore
 
       - name: Test (Release)
-        run: dotnet test LiveMonitor.sln -c Release --no-build --logger "trx;LogFileName=test-results.trx"
+        run: dotnet test LiveMonitor.sln -c Release --no-build --logger trx
 
       - name: Upload test results
         if: always()
