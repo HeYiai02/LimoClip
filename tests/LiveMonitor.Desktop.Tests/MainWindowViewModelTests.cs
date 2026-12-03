@@ -1,7 +1,10 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using Avalonia.Threading;
 using LiveMonitor.Core.Entities;
 using LiveMonitor.Core.Enums;
 using LiveMonitor.Core.Models;
+using LiveMonitor.Danmaku;
 using LiveMonitor.Desktop.Player;
 using LiveMonitor.Desktop.ViewModels;
 using Xunit;
@@ -598,6 +601,77 @@ public sealed class MainWindowViewModelTests
                 Assert.False(restoredA.PlayerView!.IsMuted);
                 Assert.False(focusPlayer.IsMuted);
                 Assert.True(tileC.PlayerView!.IsMuted);
+            });
+
+    [Fact]
+    public Task Dispose_UnsubscribesDanmakuManagerEvents() =>
+        ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            (context, viewModel) =>
+            {
+                var highlightField = typeof(DanmakuManager).GetField(
+                    nameof(DanmakuManager.HighlightTriggered),
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                var unicycleField = typeof(DanmakuManager).GetField(
+                    nameof(DanmakuManager.UnicycleBlockedUserCountChanged),
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.NotNull(highlightField);
+                Assert.NotNull(unicycleField);
+
+                Assert.NotNull(highlightField!.GetValue(context.Services.Danmaku));
+                Assert.NotNull(unicycleField!.GetValue(context.Services.Danmaku));
+
+                viewModel.Dispose();
+
+                Assert.Null(highlightField.GetValue(context.Services.Danmaku));
+                Assert.Null(unicycleField.GetValue(context.Services.Danmaku));
+                return Task.CompletedTask;
+            });
+
+    [Fact]
+    public Task StartRoomStatusMonitor_TickHandler_IsNotAsyncVoid() =>
+        ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            (_, viewModel) =>
+            {
+                var timerField = typeof(MainWindowViewModel).GetField(
+                    "_roomStatusTimer",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.NotNull(timerField);
+                var timer = Assert.IsType<DispatcherTimer>(timerField!.GetValue(viewModel));
+
+                var tickField = typeof(DispatcherTimer).GetField(
+                    nameof(DispatcherTimer.Tick),
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.NotNull(tickField);
+                var tickDelegate = Assert.IsAssignableFrom<Delegate>(tickField!.GetValue(timer));
+
+                foreach (var handler in tickDelegate.GetInvocationList())
+                {
+                    Assert.Null(handler.Method.GetCustomAttribute<AsyncStateMachineAttribute>());
+                }
+
+                return Task.CompletedTask;
+            });
+
+    [Fact]
+    public Task RunSafeAsync_WhenActionThrows_CatchesExceptionAndReportsStatus() =>
+        ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async (_, viewModel) =>
+            {
+                await viewModel.RunSafeAsync(
+                    () => Task.FromException(new InvalidOperationException("模拟异常")),
+                    "测试操作");
+
+                Assert.Equal("测试操作失败：模拟异常", viewModel.StatusText);
+
+                // OperationCanceledException 静默忽略，不覆盖既有状态文案。
+                await viewModel.RunSafeAsync(
+                    () => Task.FromException(new OperationCanceledException()),
+                    "取消操作");
+
+                Assert.Equal("测试操作失败：模拟异常", viewModel.StatusText);
             });
 
     private sealed class StubWorkspacePlayer : IWorkspacePlayer

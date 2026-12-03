@@ -1254,7 +1254,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     {
         if (sender is RoomTileViewModel source)
         {
-            _ = SwapPanesAsync(source, target);
+            _ = RunSafeAsync(() => SwapPanesAsync(source, target), "交换窗格");
         }
     }
 
@@ -1299,7 +1299,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     {
         if (sender is RoomTileViewModel tile)
         {
-            _ = ToggleFocusAsync(tile);
+            _ = RunSafeAsync(() => ToggleFocusAsync(tile), "切换焦点全屏");
         }
     }
 
@@ -1307,12 +1307,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     {
         if (sender is RoomTileViewModel tile)
         {
-            _ = RemoveRoomFromWorkspaceAsync(tile);
+            _ = RunSafeAsync(() => RemoveRoomFromWorkspaceAsync(tile), "移除窗格");
         }
     }
 
     /// <summary>双击同一窗格在「全屏」和普通平铺之间切换。</summary>
-    public void ToggleFocus(RoomTileViewModel tile) => _ = ToggleFocusAsync(tile);
+    public void ToggleFocus(RoomTileViewModel tile) => _ = RunSafeAsync(() => ToggleFocusAsync(tile), "切换焦点全屏");
 
     /// <summary>
     /// 进入焦点前处理后台窗格：全部静音（只保留浮层声音）、暂停（焦点期间只允许一个
@@ -1476,7 +1476,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
 
         var focusCts = new CancellationTokenSource();
         var token = focusCts.Token;
-        EventHandler reloadHandler = (_, _) => _ = ReloadFocusPlayerAsync(tile, player, token);
+        EventHandler reloadHandler = (_, _) => _ = RunSafeAsync(() => ReloadFocusPlayerAsync(tile, player, token), "重连焦点播放器");
         player.RefreshRequested += reloadHandler;
         player.ReconnectRequested += reloadHandler;
 
@@ -2271,6 +2271,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         RoomCatalog.Dispose();
         _focusHintTimer?.Stop();
         _focusHintTimer = null;
+        _services.Danmaku.HighlightTriggered -= OnDanmakuHighlightTriggered;
+        _services.Danmaku.UnicycleBlockedUserCountChanged -= SetUnicycleBlockedUserCount;
         ReleaseDanmakuSubscriptions();
         ExitFocus();
         DetachLayoutTracking();
@@ -2442,7 +2444,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
                     if (startPlayersImmediately && oldTile.PlayerView is null && oldTile.HasRoom)
                     {
                         // 宿主刚从自由画布切回 Dock：旧控件已在画布侧解绑，必须重新挂载播放器。
-                        _ = _players.StartAsync(oldTile);
+                        _ = RunSafeAsync(() => _players.StartAsync(oldTile), "起播窗格");
                     }
 
                     continue;
@@ -2459,7 +2461,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
                 oldTile.Assign(room);
                 if (startPlayersImmediately)
                 {
-                    _ = _players.StartAsync(oldTile);
+                    _ = RunSafeAsync(() => _players.StartAsync(oldTile), "起播窗格");
                 }
             }
 
@@ -2605,11 +2607,36 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         }
 
         _roomStatusTimer = new DispatcherTimer { Interval = RoomStatusPollInterval };
-        _roomStatusTimer.Tick += async (_, _) => await RoomCatalog.RefreshLiveStatusesAsync().ConfigureAwait(true);
+        _roomStatusTimer.Tick += (_, _) => _ = RunSafeAsync(() => RoomCatalog.RefreshLiveStatusesAsync(), "刷新开播状态");
         _roomStatusTimer.Start();
 
         // 启动后立即刷新一轮，避免首屏长时间停留在「状态未知」。
-        _ = RoomCatalog.RefreshLiveStatusesAsync();
+        _ = RunSafeAsync(() => RoomCatalog.RefreshLiveStatusesAsync(), "刷新开播状态");
+    }
+
+    /// <summary>
+    /// 统一包装计时器回调与窗格事件中的 fire-and-forget 任务：捕获未处理异常并写入状态栏，
+    /// 避免 <c>async void</c> 或未观察任务异常导致崩溃。
+    /// </summary>
+    internal async Task RunSafeAsync(Func<Task> action, string operationLabel)
+    {
+        try
+        {
+            await action().ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+            {
+                StatusText = $"{operationLabel}失败：{ex.Message}";
+            }
+        }
     }
 
     /// <summary>把工作区已知的直播状态同步到左侧主库；从未检测过的房间保持灰色未知。</summary>
