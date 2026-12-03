@@ -42,7 +42,7 @@ public partial class MainWindow : Window
     /// <summary>沉浸模式下指针是否处于空闲（控制条已隐藏），新建的浮层播放器据此初始化。</summary>
     private bool _isImmersiveIdle;
     private DateTime _lastFullscreenToggleAt;
-    private IRootDock? _savedDockLayout;
+    private readonly WorkspaceHostSwitchGuard _workspaceHostSwitch = new();
     private RoomListItemViewModel? _roomDragCandidate;
     private Point _roomDragStart;
     private bool _roomDragArmed;
@@ -282,6 +282,7 @@ public partial class MainWindow : Window
                     if (!_viewModel.IsFreeformMode)
                     {
                         Dock.Layout = _viewModel.Layout;
+                        EnsureSplitterTemplate();
                     }
                 }
                 else if (args.PropertyName == nameof(MainWindowViewModel.IsFocused))
@@ -316,8 +317,7 @@ public partial class MainWindow : Window
             _viewModel.SetWorkspaceAspect(Dock.Bounds.Width, Dock.Bounds.Height);
             if (_viewModel.IsFreeformMode)
             {
-                // 载入的是自由布局方案：Dock 不承载窗格，只保留结构用于恢复平铺。
-                _savedDockLayout = _viewModel.Layout;
+                // 载入的是自由布局方案：Dock 不承载窗格，退出自由布局时直接绑定回 _viewModel.Layout。
                 Dock.Layout = null;
             }
             else
@@ -664,17 +664,33 @@ public partial class MainWindow : Window
 
         try
         {
+            await ToggleFreeformLayoutCoreAsync();
+        }
+        catch (Exception ex)
+        {
+            _viewModel.SetStatus(MainWindowStatusText.FreeformLayoutToggleFailed(ex.Message));
+        }
+    }
+
+    private async Task ToggleFreeformLayoutCoreAsync()
+    {
+        if (_viewModel is null || _initializing)
+        {
+            return;
+        }
+
+        await _workspaceHostSwitch.TryRunExclusiveAsync(async () =>
+        {
             if (_viewModel.IsFreeformMode)
             {
                 // 退出自由布局：先把宿主切回 Dock 并重新挂载播放器。
-                await LeaveFreeformHostAsync();
+                await LeaveFreeformHostCoreAsync();
                 _viewModel.ToggleFreeformMode();
                 await _viewModel.StartWorkspacePlayersAsync();
             }
             else
             {
                 // 进入自由布局：先拆 Dock 树并等旧窗格视图释放，再解绑播放器、挂到画布，最后起播。
-                _savedDockLayout = _viewModel.Layout;
                 Dock.Layout = null;
                 Dock.IsVisible = false;
                 Dock.UpdateLayout();
@@ -693,11 +709,7 @@ public partial class MainWindow : Window
                 await Task.Delay(120);
                 await _viewModel.StartWorkspacePlayersAsync();
             }
-        }
-        catch (Exception ex)
-        {
-            _viewModel.SetStatus(MainWindowStatusText.FreeformLayoutToggleFailed(ex.Message));
-        }
+        });
     }
 
     /// <summary>
@@ -706,7 +718,17 @@ public partial class MainWindow : Window
     /// ViewModel 在 <see cref="MainWindowViewModel.LoadProfileAsync"/> 里翻转模式前通过回调等待这里完成，
     /// 否则画布一显现就会把仍挂在 Dock 上的 MpvPlayerView 再挂一次，布局测量时闪退。
     /// </summary>
-    private async Task PrepareFreeformHostAsync()
+    private Task PrepareFreeformHostAsync()
+    {
+        if (_viewModel is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        return _workspaceHostSwitch.RunSerializedAsync(PrepareFreeformHostCoreAsync);
+    }
+
+    private async Task PrepareFreeformHostCoreAsync()
     {
         if (_viewModel is null)
         {
@@ -719,7 +741,6 @@ public partial class MainWindow : Window
 
         if (!_viewModel.IsFreeformMode)
         {
-            _savedDockLayout = _viewModel.Layout;
             Dock.Layout = null;
             Dock.IsVisible = false;
             Dock.UpdateLayout();
@@ -735,7 +756,17 @@ public partial class MainWindow : Window
     /// ViewModel 在「一键自适应 / 主副屏 / 恢复比例 / 切换到平铺方案」前通过 LeaveFreeformHostAsync 回调它，
     /// 避免播放器被销毁在仍可见的画布视觉树上导致闪退，也避免新布局落在隐藏的 Dock 上导致“没有效果”。
     /// </summary>
-    private async Task LeaveFreeformHostAsync()
+    private Task LeaveFreeformHostAsync()
+    {
+        if (_viewModel is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        return _workspaceHostSwitch.RunSerializedAsync(LeaveFreeformHostCoreAsync);
+    }
+
+    private async Task LeaveFreeformHostCoreAsync()
     {
         if (_viewModel is null)
         {
@@ -750,7 +781,7 @@ public partial class MainWindow : Window
         await Task.Delay(120);
 
         _viewModel.DetachWorkspacePlayers();
-        Dock.Layout = _savedDockLayout ?? _viewModel.Layout;
+        Dock.Layout = _viewModel.Layout;
         Dock.Bind(DockControl.LayoutProperty,
             new Avalonia.Data.Binding(nameof(MainWindowViewModel.Layout)));
         Dock.IsVisible = !_viewModel.IsWorkspaceEmpty;
@@ -763,22 +794,23 @@ public partial class MainWindow : Window
     }
 
     private async void OnFreeformPipPreset(object? sender, RoutedEventArgs e)
-    {        if (_viewModel is null || _initializing)
+    {
+        if (_viewModel is null || _initializing)
         {
             return;
         }
 
-        if (!_viewModel.IsFreeformMode)
+        try
         {
-            OnToggleFreeformLayout(sender, e);
-            await Task.Delay(200);
-            if (!_viewModel.IsFreeformMode)
-            {
-                return;
-            }
+            await _workspaceHostSwitch.EnsureFreeformAndApplyPresetAsync(
+                () => _viewModel.IsFreeformMode,
+                ToggleFreeformLayoutCoreAsync,
+                () => _viewModel.ApplyFreeformPreset(FreeformPreset.PictureInPicture));
         }
-
-        _viewModel.ApplyFreeformPreset(FreeformPreset.PictureInPicture);
+        catch (Exception ex)
+        {
+            _viewModel.SetStatus(MainWindowStatusText.FreeformLayoutToggleFailed(ex.Message));
+        }
     }
 
     private void OnSwitchToWorkspace(object? sender, RoutedEventArgs e)
