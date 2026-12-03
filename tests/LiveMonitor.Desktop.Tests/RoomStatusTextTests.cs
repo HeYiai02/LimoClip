@@ -45,7 +45,7 @@ public sealed class RoomStatusTextTests
     {
         Assert.Equal(
             "直播流已中断，60 秒后自动重试",
-            RoomStatusText.FailureRecheckDetail(ReconnectPolicy.FailureRecheckDelay));
+            RoomStatusText.FailureRecheckDetail(PlayerReconnectPolicy.FailureRecheckDelay));
     }
 
     [Theory]

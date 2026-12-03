@@ -494,7 +494,7 @@ Program.Main
 
 - `WorkspacePlayerManager`：监控侧核心服务——
   - `StartAsync(tile)`：解析房间 → 取 Cookie → `provider.GetRoomStatusAsync` → 更新窗格标题/状态 → `QualityPolicy.Choose` 选画质（紧凑尺寸下分辨率上限 480p）→ `player.PlayAsync(quality)` → 挂弹幕会话；起播与切档时的紧凑帧率由 `AdaptiveQualityPolicy` 当前状态决定（默认保持源帧率）；自定义清流会调用 `player.SetDanmakuEnabled(false)` 隐藏窗格弹幕开关；
-  - 失败处理：`ReconnectPolicy`（3s/10s/30s 退避，最多 3 次）→ 60s 失败复检；主播离线时定时轮询（60s）；
+  - 失败处理：`PlayerReconnectPolicy`（3s/10s/30s 退避，最多 3 次）→ 60s 失败复检；主播离线时定时轮询（60s）；
 - 自动降档守护（V0.7.5）：每轮巡检按采样窗口换算丢帧率（帧率缺失/异常按 30 兜底），连续 3 个坏周期（丢帧率 > 5%）后降到当前档位之下最高可用画质（同高度优先高帧率），切档失败退到 15fps 紧凑模式；纯规则在 Services/DropGuardPolicy，由 DropGuardPolicyTests 覆盖，管理器只保留巡检节奏与切档副作用。
 - 自适应画质（V0.7.6）：不再按布局尺寸/路数静态把窗格压到 15fps。2 秒巡检节拍读取状态栏 GPU 采样（`GpuLoadSnapshot`：nvidia-smi 利用率/解码占用），`AdaptiveQualityPolicy` 分档——利用率 ≥85% 或解码 ≥80% 为压力、利用率 ≤60% 且解码 ≤55% 为健康、无采样（非 N 卡/无 nvidia-smi）为 Unknown（只保留逐窗格丢帧守护，不主动压帧率）；连续 2 个压力周期（约 4 秒）给全部在播窗格开紧凑（15fps），进入紧凑后仍连续压力 3 个周期再各降一档画质；连续健康 15 个周期（约 30 秒）解除紧凑并按当前布局尺寸把画质升回策略目标；上下阈值分开避免抖动，纯规则在 Services/AdaptiveQualityPolicy，由 AdaptiveQualityPolicyTests 覆盖。
   - 播放器状态 → 窗格状态文本（`PlayerStateText`：连接中/直播中/已停止/重连中/播放失败）；同一映射还给出状态遮罩/加载条/重试按钮的可见性与默认标题详情（`Overlay`，由 `PlayerStateTextTests` 覆盖）；

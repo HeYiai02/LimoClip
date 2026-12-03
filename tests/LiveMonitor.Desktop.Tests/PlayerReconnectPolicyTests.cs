@@ -3,7 +3,7 @@ using Xunit;
 
 namespace LiveMonitor.Desktop.Tests;
 
-public sealed class ReconnectPolicyTests
+public sealed class PlayerReconnectPolicyTests
 {
     [Theory]
     [InlineData(0, 3)]
@@ -13,13 +13,13 @@ public sealed class ReconnectPolicyTests
     [InlineData(10, 30)]
     public void DelayForAttempt_UsesThreeTenThirtyBackoff(int attempt, int expectedSeconds)
     {
-        Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), ReconnectPolicy.DelayForAttempt(attempt));
+        Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), PlayerReconnectPolicy.DelayForAttempt(attempt));
     }
 
     [Fact]
     public void RetryBudget_IsThreeAttemptsThen60SecondRecheck()
     {
-        Assert.Equal(3, ReconnectPolicy.MaxAttempts);
-        Assert.Equal(TimeSpan.FromSeconds(60), ReconnectPolicy.FailureRecheckDelay);
+        Assert.Equal(3, PlayerReconnectPolicy.MaxAttempts);
+        Assert.Equal(TimeSpan.FromSeconds(60), PlayerReconnectPolicy.FailureRecheckDelay);
     }
 }

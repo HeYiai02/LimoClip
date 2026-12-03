@@ -954,7 +954,7 @@ public sealed class WorkspacePlayerManager : IDisposable
 
             _retryCounts.TryGetValue(tile.PaneId, out var previous);
             attempt = previous + 1;
-            if (attempt > ReconnectPolicy.MaxAttempts)
+            if (attempt > PlayerReconnectPolicy.MaxAttempts)
             {
                 _retryCounts.Remove(tile.PaneId);
                 exhausted = true;
@@ -983,7 +983,7 @@ public sealed class WorkspacePlayerManager : IDisposable
     {
         try
         {
-            await Task.Delay(ReconnectPolicy.DelayForAttempt(attempt), cts.Token).ConfigureAwait(false);
+            await Task.Delay(PlayerReconnectPolicy.DelayForAttempt(attempt), cts.Token).ConfigureAwait(false);
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 bool shouldStart;
@@ -1042,7 +1042,7 @@ public sealed class WorkspacePlayerManager : IDisposable
         // 连续重连失败后不显示“未开播”（主播可能仍在播，只是本机网络到 CDN 不稳），
         // 保持「直播流中断」语义并每 60 秒自动复检一次主播状态。
         tile.StateText = RoomStatusText.Reconnecting;
-        tile.DetailText = RoomStatusText.FailureRecheckDetail(ReconnectPolicy.FailureRecheckDelay);
+        tile.DetailText = RoomStatusText.FailureRecheckDetail(PlayerReconnectPolicy.FailureRecheckDelay);
         ScheduleOfflinePoll(tile, force: true);
     }
 
