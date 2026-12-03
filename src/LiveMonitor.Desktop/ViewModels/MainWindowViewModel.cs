@@ -63,9 +63,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     private IWorkspacePlayer? _activeFocusPlayer;
     private CancellationTokenSource? _focusCts;
     private CancellationTokenSource? _focusReloadCts;
+    private CancellationTokenSource? _focusResumeCts;
     private EventHandler? _focusReloadHandler;
+    private DateTimeOffset? _focusEnteredAt;
     private Dictionary<string, bool>? _focusMuteSnapshot;
-    private Dictionary<string, bool>? _focusPauseSnapshot;
+    private Dictionary<string, FocusBackgroundSnapshot>? _focusPauseSnapshot;
     private Dictionary<Guid, bool>? _masterMuteSnapshot;
     private bool? _masterMuteFocusWasMuted;
     private bool _isMasterMuted;
@@ -109,6 +111,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     private sealed record TilePlaybackSnapshot(RoomStatus? Status, string StateText, string DetailText);
 
     private sealed record TileAudioSnapshot(bool Muted, int Volume);
+
+    private sealed record FocusBackgroundSnapshot(bool WasPaused, bool WasPlaying);
 
     public MainWindowViewModel(AppServices services)
     {
@@ -1336,15 +1340,28 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     /// <summary>双击同一窗格在「全屏」和普通平铺之间切换。</summary>
     public void ToggleFocus(RoomTileViewModel tile) => _ = RunSafeAsync(() => ToggleFocusAsync(tile), "切换焦点全屏");
 
+    private void CancelPendingFocusResume()
+    {
+        var previous = _focusResumeCts;
+        _focusResumeCts = null;
+        if (previous is not null)
+        {
+            previous.Cancel();
+            previous.Dispose();
+        }
+    }
+
     /// <summary>
     /// 进入焦点前处理后台窗格：全部静音（只保留浮层声音）、暂停（焦点期间只允许一个
     /// 播放器解码/合成，否则隐藏窗格的 mpv 仍在 60fps 抢 GPU，弹幕会掉到 40 多帧）、
-    /// 清空弹幕叠层（让共享帧循环把隐藏窗格移出）。进入前的静音/暂停状态会记录，退出时恢复。
+    /// 清空弹幕叠层（让共享帧循环把隐藏窗格移出）。进入前的静音/暂停状态与时间点会记录，退出时按停留时长分级恢复。
     /// </summary>
     internal void PrepareFocusBackgroundPanes()
     {
+        CancelPendingFocusResume();
+        _focusEnteredAt = FocusClock();
         _focusMuteSnapshot = new Dictionary<string, bool>(StringComparer.Ordinal);
-        _focusPauseSnapshot = new Dictionary<string, bool>(StringComparer.Ordinal);
+        _focusPauseSnapshot = new Dictionary<string, FocusBackgroundSnapshot>(StringComparer.Ordinal);
         if (Layout is null)
         {
             return;
@@ -1360,8 +1377,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             _focusMuteSnapshot[candidate.PaneId] = existing.IsMuted;
             existing.SetMute(true);
 
-            _focusPauseSnapshot[candidate.PaneId] = existing.IsPaused;
-            if (!existing.IsPaused)
+            var wasPaused = existing.IsPaused;
+            var wasPlaying = existing.State == PlayerState.Playing;
+            _focusPauseSnapshot[candidate.PaneId] = new FocusBackgroundSnapshot(wasPaused, wasPlaying);
+            if (!wasPaused)
             {
                 existing.SetPaused(true);
             }
@@ -1370,29 +1389,111 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         }
     }
 
-    /// <summary>退出焦点时把进入前处于播放状态的窗格恢复播放；用户原本暂停的保持暂停。</summary>
-    private void RestoreFocusPauseState()
+    /// <summary>
+    /// 退出焦点时恢复后台窗格：用户原本手动暂停的保持暂停；短时焦点直接取消暂停；
+    /// 中等时长并发复拉当前清晰度追实时；长时焦点并发完整刷新重新解析地址。
+    /// </summary>
+    private Task? RestoreFocusPauseState()
     {
-        if (_focusPauseSnapshot is null)
+        var snapshots = _focusPauseSnapshot;
+        var enteredAt = _focusEnteredAt;
+        _focusPauseSnapshot = null;
+        _focusEnteredAt = null;
+        if (snapshots is null)
         {
-            return;
+            return null;
         }
+
+        var focusDuration = enteredAt is { } start ? FocusClock() - start : TimeSpan.Zero;
+        if (focusDuration < TimeSpan.Zero)
+        {
+            focusDuration = TimeSpan.Zero;
+        }
+
+        var reloadTiles = new List<RoomTileViewModel>();
+        var refreshTiles = new List<RoomTileViewModel>();
 
         if (Layout is not null)
         {
             foreach (var candidate in WorkspaceDockBuilder.EnumerateTiles(Layout))
             {
-                if (candidate.PlayerView is { } player
-                    && _focusPauseSnapshot.TryGetValue(candidate.PaneId, out var wasPaused)
-                    && !wasPaused)
+                if (candidate.PlayerView is not { } player
+                    || !snapshots.TryGetValue(candidate.PaneId, out var snapshot)
+                    || snapshot.WasPaused)
+                {
+                    continue;
+                }
+
+                // 进入焦点前未处于播放态的窗格不额外刷流，仅解除暂停即可。
+                if (!snapshot.WasPlaying || !candidate.HasRoom)
                 {
                     player.SetPaused(false);
+                    continue;
+                }
+
+                var action = FocusResumePolicy.Decide(
+                    wasPausedBeforeFocus: false,
+                    focusDuration,
+                    hasCurrentQuality: player.CurrentQuality is not null);
+                switch (action)
+                {
+                    case FocusResumeAction.ResumeOnly:
+                        player.SetPaused(false);
+                        break;
+                    case FocusResumeAction.ReloadCurrentQuality:
+                        reloadTiles.Add(candidate);
+                        break;
+                    case FocusResumeAction.FullRefresh:
+                        refreshTiles.Add(candidate);
+                        break;
                 }
             }
         }
 
-        _focusPauseSnapshot = null;
+        if (reloadTiles.Count == 0 && refreshTiles.Count == 0)
+        {
+            return null;
+        }
+
+        CancelPendingFocusResume();
+        var resumeCts = new CancellationTokenSource();
+        _focusResumeCts = resumeCts;
+        var token = resumeCts.Token;
+
+        return RunSafeAsync(async () =>
+        {
+            try
+            {
+                var tasks = new List<Task>(reloadTiles.Count + refreshTiles.Count);
+                foreach (var tile in reloadTiles)
+                {
+                    tasks.Add(_players.ReloadLiveEdgeAsync(tile, token));
+                }
+
+                foreach (var tile in refreshTiles)
+                {
+                    tasks.Add(_players.RefreshTileAsync(tile, token));
+                }
+
+                await Task.WhenAll(tasks).ConfigureAwait(true);
+            }
+            finally
+            {
+                if (ReferenceEquals(_focusResumeCts, resumeCts))
+                {
+                    _focusResumeCts = null;
+                }
+
+                resumeCts.Dispose();
+            }
+        }, "恢复工作区实时画面");
     }
+
+    /// <summary>测试接缝：替换焦点停留时长时钟（默认 UTC 当前时间）。</summary>
+    internal Func<DateTimeOffset> FocusClock { get; set; } = static () => DateTimeOffset.UtcNow;
+
+    /// <summary>最近一次退出焦点触发的后台并发追实时任务（测试可精准等待，生产不阻塞 UI）。</summary>
+    internal Task? LastFocusResumeTask { get; private set; }
 
     /// <summary>测试接缝：替换工作区窗格播放器工厂（null 时创建真实 MpvPlayerView）。</summary>
     internal Func<IWorkspacePlayer>? WorkspacePlayerFactory { get; set; }
@@ -1431,8 +1532,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         _focusMuteSnapshot ??= new Dictionary<string, bool>(StringComparer.Ordinal);
         _focusMuteSnapshot.TryAdd(tile.PaneId, player.IsMuted);
 
-        _focusPauseSnapshot ??= new Dictionary<string, bool>(StringComparer.Ordinal);
-        _focusPauseSnapshot.TryAdd(tile.PaneId, false);
+        _focusPauseSnapshot ??= new Dictionary<string, FocusBackgroundSnapshot>(StringComparer.Ordinal);
+        if (_focusPauseSnapshot.TryGetValue(tile.PaneId, out var existingSnapshot))
+        {
+            _focusPauseSnapshot[tile.PaneId] = existingSnapshot with { WasPlaying = true };
+        }
+        else
+        {
+            _focusPauseSnapshot[tile.PaneId] = new FocusBackgroundSnapshot(WasPaused: false, WasPlaying: true);
+        }
 
         player.SetMute(true);
         player.SetPaused(true);
@@ -1662,13 +1770,19 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             player.Dispose();
         }
 
-        RestoreFocusPauseState();
+        // 先清 _focusedTile（使 IsFocused 变为 false），避免后续并发追实时立即进入 Playing 时
+        // 被 OnWorkspacePlayerBecamePlaying 误判仍在焦点中而重新暂停静音。
+        _focusedTile = null;
 
         if (_focusMuteSnapshot is not null && Layout is not null)
         {
             foreach (var candidate in WorkspaceDockBuilder.EnumerateTiles(Layout))
             {
-                if (_focusMuteSnapshot.TryGetValue(candidate.PaneId, out var muted))
+                if (IsMasterMuted)
+                {
+                    candidate.PlayerView?.SetMute(true);
+                }
+                else if (_focusMuteSnapshot.TryGetValue(candidate.PaneId, out var muted))
                 {
                     candidate.PlayerView?.SetMute(muted);
                 }
@@ -1676,7 +1790,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         }
 
         _focusMuteSnapshot = null;
-        _focusedTile = null;
+        LastFocusResumeTask = RestoreFocusPauseState();
         HideFocusHint();
         OnPropertyChanged(nameof(IsFocused));
         OnPropertyChanged(nameof(FocusedTitle));
@@ -2301,6 +2415,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         _services.Danmaku.HighlightTriggered -= OnDanmakuHighlightTriggered;
         _services.Danmaku.UnicycleBlockedUserCountChanged -= SetUnicycleBlockedUserCount;
         ReleaseDanmakuSubscriptions();
+        CancelPendingFocusResume();
         ExitFocus();
         DetachLayoutTracking();
         DisposePlayers(Layout);
@@ -2702,6 +2817,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
 
     private void DisposePlayers(IRootDock? layout)
     {
+        CancelPendingFocusResume();
         if (layout is null)
         {
             return;

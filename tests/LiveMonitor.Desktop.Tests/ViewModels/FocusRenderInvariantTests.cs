@@ -345,6 +345,278 @@ public sealed class FocusRenderInvariantTests
             });
     }
 
+    [Fact]
+    public async Task Focus_exit_after_medium_stay_reloads_live_panes_concurrently_and_keeps_user_paused()
+    {
+        LiveRoom r1 = null!;
+        LiveRoom r2 = null!;
+        LiveRoom r3 = null!;
+        await ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context =>
+            {
+                r1 = await ViewModelTestHarness.AddRoomAsync(context, 1, "主播1", roomId: "cs_fmed_1");
+                r2 = await ViewModelTestHarness.AddRoomAsync(context, 2, "主播2", roomId: "cs_fmed_2");
+                r3 = await ViewModelTestHarness.AddRoomAsync(context, 3, "主播3", roomId: "cs_fmed_3");
+            },
+            async (_, viewModel) =>
+            {
+                var now = new DateTimeOffset(2026, 12, 3, 21, 0, 0, TimeSpan.Zero);
+                viewModel.FocusClock = () => now;
+
+                await viewModel.AddRoomToWorkspaceAsync(r1.Id, startPlayback: false);
+                await viewModel.AddRoomToWorkspaceAsync(r2.Id, startPlayback: false);
+                await viewModel.AddRoomToWorkspaceAsync(r3.Id, startPlayback: false);
+
+                var tiles = viewModel.WorkspaceTiles.Where(tile => tile.HasRoom).ToArray();
+                Assert.Equal(3, tiles.Length);
+
+                var p1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var p1Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var q1 = new StreamQuality("720p", "高清", 720, 30, "https://cached.example/1.flv", new Dictionary<string, string>());
+                var q2 = new StreamQuality("720p", "高清", 720, 30, "https://cached.example/2.flv", new Dictionary<string, string>());
+                var q3 = new StreamQuality("720p", "高清", 720, 30, "https://cached.example/3.flv", new Dictionary<string, string>());
+
+                var p1 = new RecordingWorkspacePlayer();
+                var p2 = new RecordingWorkspacePlayer();
+                var p3 = new RecordingWorkspacePlayer();
+                tiles[0].PlayerView = p1;
+                tiles[1].PlayerView = p2;
+                tiles[2].PlayerView = p3;
+                viewModel.WorkspacePlayers.EnsurePlayer(tiles[0]);
+                viewModel.WorkspacePlayers.EnsurePlayer(tiles[1]);
+                viewModel.WorkspacePlayers.EnsurePlayer(tiles[2]);
+
+                await p1.PlayAsync(q1);
+                await p2.PlayAsync(q2);
+                await p3.PlayAsync(q3);
+                p1.SetMute(false);
+                p2.SetMute(true);
+                p3.SetPaused(true);
+
+                p1.PlayHook = async (_, ct) =>
+                {
+                    p1Entered.TrySetResult();
+                    using var reg = ct.Register(() => p1Release.TrySetCanceled(ct));
+                    await p1Release.Task.ConfigureAwait(false);
+                };
+
+                viewModel.ApplyFocusTileState(tiles[0]);
+                viewModel.PrepareFocusBackgroundPanes();
+                Assert.True(p1.IsPaused);
+                Assert.True(p2.IsPaused);
+                Assert.True(p3.IsPaused);
+
+                // 焦点停留 20 秒（中等时长：5s..60s），退出时应并发复拉当前画质，跳过用户原本暂停的第 3 路。
+                now = now.AddSeconds(20);
+                viewModel.ExitFocus();
+
+                try
+                {
+                    await p1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    await WaitUntilAsync(() => p2.PlayCalls >= 2, "退出焦点并发复拉时第 2 路不应被卡住的第 1 路阻塞。");
+                    Assert.Equal("https://cached.example/2.flv", p2.CurrentQuality?.StreamUrl);
+                    Assert.Equal(1, p3.PlayCalls);
+                    Assert.True(p3.IsPaused);
+                }
+                finally
+                {
+                    p1Release.TrySetResult();
+                }
+
+                if (viewModel.LastFocusResumeTask is { } resumeTask)
+                {
+                    await resumeTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+
+                Assert.Equal(2, p1.PlayCalls);
+                Assert.Equal("https://cached.example/1.flv", p1.CurrentQuality?.StreamUrl);
+                Assert.False(p1.IsMuted);
+                Assert.True(p2.IsMuted);
+                Assert.True(p3.IsPaused);
+            });
+    }
+
+    [Fact]
+    public async Task Focus_exit_after_long_stay_full_refreshes_background_panes_with_fresh_urls()
+    {
+        LiveRoom r1 = null!;
+        LiveRoom r2 = null!;
+        await ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context =>
+            {
+                r1 = await ViewModelTestHarness.AddRoomAsync(context, 1, "长焦1", roomId: "cs_flong_1");
+                r2 = await ViewModelTestHarness.AddRoomAsync(context, 2, "长焦2", roomId: "cs_flong_2");
+                r1.RawUrl = "https://fresh.example/1.flv";
+                r2.RawUrl = "https://fresh.example/2.flv";
+                await context.Services.Rooms.UpdateAsync(r1);
+                await context.Services.Rooms.UpdateAsync(r2);
+            },
+            async (_, viewModel) =>
+            {
+                var now = new DateTimeOffset(2026, 12, 3, 21, 0, 0, TimeSpan.Zero);
+                viewModel.FocusClock = () => now;
+
+                await viewModel.AddRoomToWorkspaceAsync(r1.Id, startPlayback: false);
+                await viewModel.AddRoomToWorkspaceAsync(r2.Id, startPlayback: false);
+
+                var tiles = viewModel.WorkspaceTiles.Where(tile => tile.HasRoom).ToArray();
+                var p1 = new RecordingWorkspacePlayer();
+                var p2 = new RecordingWorkspacePlayer();
+                tiles[0].PlayerView = p1;
+                tiles[1].PlayerView = p2;
+                viewModel.WorkspacePlayers.EnsurePlayer(tiles[0]);
+                viewModel.WorkspacePlayers.EnsurePlayer(tiles[1]);
+
+                await p1.PlayAsync(new StreamQuality("720p", "高清", 720, 30, "https://expired.example/1.flv", new Dictionary<string, string>()));
+                await p2.PlayAsync(new StreamQuality("720p", "高清", 720, 30, "https://expired.example/2.flv", new Dictionary<string, string>()));
+
+                viewModel.ApplyFocusTileState(tiles[0]);
+                viewModel.PrepareFocusBackgroundPanes();
+
+                // 焦点停留 90 秒（>= 60s），退出时应走完整刷新拿到最新流地址。
+                now = now.AddSeconds(90);
+                viewModel.ExitFocus();
+
+                Assert.NotNull(viewModel.LastFocusResumeTask);
+                await viewModel.LastFocusResumeTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.Equal("https://fresh.example/1.flv", p1.CurrentQuality?.StreamUrl);
+                Assert.Equal("https://fresh.example/2.flv", p2.CurrentQuality?.StreamUrl);
+            });
+    }
+
+    [Fact]
+    public async Task Focus_exit_medium_stay_when_cached_url_fails_falls_back_to_full_refresh()
+    {
+        LiveRoom r1 = null!;
+        await ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context =>
+            {
+                r1 = await ViewModelTestHarness.AddRoomAsync(context, 1, "降级刷新主播", roomId: "cs_ffallback_1");
+                r1.RawUrl = "https://fresh.example/fallback.flv";
+                await context.Services.Rooms.UpdateAsync(r1);
+            },
+            async (_, viewModel) =>
+            {
+                var now = new DateTimeOffset(2026, 12, 3, 21, 0, 0, TimeSpan.Zero);
+                viewModel.FocusClock = () => now;
+
+                await viewModel.AddRoomToWorkspaceAsync(r1.Id, startPlayback: false);
+                var tile = viewModel.WorkspaceTiles.Single(t => t.HasRoom);
+                var player = new RecordingWorkspacePlayer();
+                tile.PlayerView = player;
+                viewModel.WorkspacePlayers.EnsurePlayer(tile);
+
+                await player.PlayAsync(new StreamQuality("720p", "高清", 720, 30, "https://expired.example/old.flv", new Dictionary<string, string>()));
+                player.PlayHook = (quality, _) =>
+                {
+                    if (quality.StreamUrl == "https://expired.example/old.flv")
+                    {
+                        throw new InvalidOperationException("403 签名过期");
+                    }
+
+                    return Task.CompletedTask;
+                };
+
+                viewModel.ApplyFocusTileState(tile);
+                viewModel.PrepareFocusBackgroundPanes();
+
+                now = now.AddSeconds(20);
+                viewModel.ExitFocus();
+
+                Assert.NotNull(viewModel.LastFocusResumeTask);
+                await viewModel.LastFocusResumeTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // 先试缓存地址失败后，应自动回退到重新解析并用新地址起播成功。
+                Assert.Equal("https://fresh.example/fallback.flv", player.CurrentQuality?.StreamUrl);
+                Assert.Equal(PlayerState.Playing, player.State);
+            });
+    }
+
+    [Fact]
+    public async Task Focus_exit_while_master_muted_keeps_background_panes_muted()
+    {
+        LiveRoom r1 = null!;
+        await ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context => r1 = await ViewModelTestHarness.AddRoomAsync(context, 1, "静音焦点主播", roomId: "cs_fmute_1"),
+            async (_, viewModel) =>
+            {
+                await viewModel.AddRoomToWorkspaceAsync(r1.Id, startPlayback: false);
+                var tile = viewModel.WorkspaceTiles.Single(t => t.HasRoom);
+                var player = new RecordingWorkspacePlayer();
+                tile.PlayerView = player;
+                player.SetMute(false);
+
+                viewModel.ApplyFocusTileState(tile);
+                viewModel.PrepareFocusBackgroundPanes();
+
+                // 焦点期间用户点击全局静音。
+                viewModel.ToggleMasterMute();
+                Assert.True(viewModel.IsMasterMuted);
+
+                viewModel.ExitFocus();
+
+                // 退出焦点后因为全局静音仍开启，不得将窗格错误取消静音。
+                Assert.True(player.IsMuted);
+            });
+    }
+
+    [Fact]
+    public async Task Focus_reenter_during_exit_resume_cancels_inflight_resume_without_resuming_background()
+    {
+        LiveRoom r1 = null!;
+        await ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context => r1 = await ViewModelTestHarness.AddRoomAsync(context, 1, "快切焦点主播", roomId: "cs_freenter_1"),
+            async (_, viewModel) =>
+            {
+                var now = new DateTimeOffset(2026, 12, 3, 21, 0, 0, TimeSpan.Zero);
+                viewModel.FocusClock = () => now;
+
+                await viewModel.AddRoomToWorkspaceAsync(r1.Id, startPlayback: false);
+                var tile = viewModel.WorkspaceTiles.Single(t => t.HasRoom);
+                var player = new RecordingWorkspacePlayer();
+                tile.PlayerView = player;
+                viewModel.WorkspacePlayers.EnsurePlayer(tile);
+
+                await player.PlayAsync(new StreamQuality("720p", "高清", 720, 30, "https://cached.example/reenter.flv", new Dictionary<string, string>()));
+
+                var reloadEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var reloadCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                player.PlayHook = async (_, ct) =>
+                {
+                    reloadEntered.TrySetResult();
+                    using var reg = ct.Register(() => reloadCanceled.TrySetResult());
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+                };
+
+                viewModel.ApplyFocusTileState(tile);
+                viewModel.PrepareFocusBackgroundPanes();
+
+                now = now.AddSeconds(20);
+                viewModel.ExitFocus();
+                await reloadEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // 恢复任务仍在拉流中时用户立刻再次进入焦点：旧恢复任务应立即被取消，且窗格继续处于暂停态。
+                viewModel.ApplyFocusTileState(tile);
+                viewModel.PrepareFocusBackgroundPanes();
+
+                await reloadCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                if (viewModel.LastFocusResumeTask is { } resumeTask)
+                {
+                    await resumeTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+
+                Assert.True(player.IsPaused);
+                Assert.True(player.IsMuted);
+                viewModel.ExitFocus();
+            });
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, string message)
     {
         var deadline = DateTime.UtcNow.AddSeconds(5);
@@ -378,6 +650,8 @@ public sealed class FocusRenderInvariantTests
 
         public List<IReadOnlyList<DanmakuMessage>> Danmaku { get; } = [];
 
+        public Func<StreamQuality, CancellationToken, Task>? PlayHook { get; set; }
+
         public int PlayCalls => Volatile.Read(ref _playCalls);
 
         public Avalonia.Controls.Control? View => _view;
@@ -410,15 +684,20 @@ public sealed class FocusRenderInvariantTests
 
         public void RaiseReconnectRequested() => ReconnectRequested?.Invoke(this, EventArgs.Empty);
 
-        public Task PlayAsync(StreamQuality quality, CancellationToken ct = default)
+        public async Task PlayAsync(StreamQuality quality, CancellationToken ct = default)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             ct.ThrowIfCancellationRequested();
             Interlocked.Increment(ref _playCalls);
+            if (PlayHook is not null)
+            {
+                await PlayHook(quality, ct).ConfigureAwait(false);
+            }
+
             CurrentQuality = quality;
+            IsPaused = false;
             State = PlayerState.Playing;
             StateChanged?.Invoke(this, EventArgs.Empty);
-            return Task.CompletedTask;
         }
 
         public Task SwitchQualityAsync(StreamQuality quality, CancellationToken ct = default)

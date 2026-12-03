@@ -920,38 +920,119 @@ public sealed class WorkspacePlayerManager : IDisposable
         _parseGate.Dispose();
     }
 
-    /// <summary>用户点击窗格“刷新”：清掉退避重试计时器，立即重新解析地址并起播。</summary>
-    private async Task RefreshTileAsync(RoomTileViewModel tile)
+    /// <summary>刷新指定窗格：清掉退避重试/离线轮询计时器，立即重新解析地址并起播。</summary>
+    public async Task RefreshTileAsync(RoomTileViewModel tile, CancellationToken ct = default)
     {
         if (_disposed || !tile.HasRoom)
         {
             return;
         }
 
-        lock (_gate)
-        {
-            _retryCounts.Remove(tile.PaneId);
-            if (_retryDelays.Remove(tile.PaneId, out var retryCts))
-            {
-                retryCts.Cancel();
-                retryCts.Dispose();
-            }
-
-            if (_offlinePolls.Remove(tile.PaneId, out var pollCts))
-            {
-                pollCts.Cancel();
-                pollCts.Dispose();
-            }
-        }
+        ClearTimersForPane(tile.PaneId);
 
         try
         {
-            await StartAsync(tile);
+            await StartAsync(tile, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // 再次进入焦点、切换方案或关闭窗口时的正常取消。
         }
         catch (Exception ex) when (!_disposed)
         {
             tile.StateText = RoomStatusText.PlaybackFailed;
             tile.DetailText = ex.Message;
+        }
+    }
+
+    /// <summary>
+    /// 退出焦点等暂停恢复后快速追回实时边缘：沿用当前清晰度直接重拉最新流（跳过平台接口解析），
+    /// 若缓存流地址已过期或拉流失败，自动降级为 <see cref="RefreshTileAsync"/> 重新解析并起播。
+    /// </summary>
+    public async Task ReloadLiveEdgeAsync(RoomTileViewModel tile, CancellationToken ct = default)
+    {
+        if (_disposed || !tile.HasRoom)
+        {
+            return;
+        }
+
+        var player = tile.PlayerView;
+        var quality = player?.CurrentQuality;
+        if (player is null || quality is null)
+        {
+            await RefreshTileAsync(tile, ct);
+            return;
+        }
+
+        ClearTimersForPane(tile.PaneId);
+
+        CancellationTokenSource cts;
+        lock (_gate)
+        {
+            if (_starts.Remove(tile.PaneId, out var previous))
+            {
+                previous.Cancel();
+                previous.Dispose();
+            }
+
+            cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            _starts[tile.PaneId] = cts;
+        }
+
+        var shouldFallbackRefresh = false;
+        try
+        {
+            player.ShowLoading(RoomStatusText.Connecting);
+            await player.PlayAsync(quality, cts.Token);
+            if (!_disposed && player.State == PlayerState.Playing)
+            {
+                NotifyPlayerBecamePlaying(tile, player);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 再次进入焦点、切换方案或移除窗格时的正常取消。
+        }
+        catch (Exception) when (!_disposed && !cts.IsCancellationRequested)
+        {
+            // 缓存流签名地址可能已提前失效，降级走完整刷新重新向平台解析地址。
+            shouldFallbackRefresh = true;
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (_starts.TryGetValue(tile.PaneId, out var current) && ReferenceEquals(current, cts))
+                {
+                    _starts.Remove(tile.PaneId);
+                }
+            }
+
+            cts.Dispose();
+        }
+
+        if (shouldFallbackRefresh && !_disposed && !ct.IsCancellationRequested)
+        {
+            await RefreshTileAsync(tile, ct);
+        }
+    }
+
+    private void ClearTimersForPane(string paneId)
+    {
+        lock (_gate)
+        {
+            _retryCounts.Remove(paneId);
+            if (_retryDelays.Remove(paneId, out var retryCts))
+            {
+                retryCts.Cancel();
+                retryCts.Dispose();
+            }
+
+            if (_offlinePolls.Remove(paneId, out var pollCts))
+            {
+                pollCts.Cancel();
+                pollCts.Dispose();
+            }
         }
     }
 
