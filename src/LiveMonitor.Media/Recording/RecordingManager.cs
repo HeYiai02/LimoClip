@@ -548,30 +548,15 @@ public sealed class RecordingManager
             workers = _active.Values.ToList();
         }
 
+        // 先统一置位停止意图，再并行优雅停录与分片收尾：避免多路串行停录击穿 AppServices 的 5 秒关闭预算。
         foreach (var worker in workers)
         {
-            try
-            {
-                worker.StopRequested = true;
-                var recorder = worker.Recorder;
-                if (recorder is not null)
-                {
-                    await recorder.StopGracefullyAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex)
-            {
-                _log($"关闭时停止录制异常（{FormatRoom(worker.Room)}）：{ex.Message}");
-            }
+            worker.StopRequested = true;
+        }
 
-            try
-            {
-                await worker.FinalizeAsync(requestedStop: true).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _log($"关闭时收尾录制异常（{FormatRoom(worker.Room)}）：{ex.Message}");
-            }
+        if (workers.Count > 0)
+        {
+            await Task.WhenAll(workers.Select(StopAndFinalizeWorkerAsync)).ConfigureAwait(false);
         }
 
         if (_danmaku is not null && ReferenceEquals(_danmaku.HighlightEventEnricher, HighlightTracker))
@@ -584,6 +569,31 @@ public sealed class RecordingManager
         await _poller.DisposeAsync().ConfigureAwait(false);
         _jobGuard.Dispose();
         _log("录制引擎已停止。");
+    }
+
+    private async Task StopAndFinalizeWorkerAsync(RecordingSessionWorker worker)
+    {
+        try
+        {
+            var recorder = worker.Recorder;
+            if (recorder is not null)
+            {
+                await recorder.StopGracefullyAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            _log($"关闭时停止录制异常（{FormatRoom(worker.Room)}）：{ex.Message}");
+        }
+
+        try
+        {
+            await worker.FinalizeAsync(requestedStop: true).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log($"关闭时收尾录制异常（{FormatRoom(worker.Room)}）：{ex.Message}");
+        }
     }
 
     // ---- 开播轮询接缝（RecordingTargetPoller 的宿主实现，仅程序集内可见） ----
@@ -815,6 +825,11 @@ public sealed class RecordingManager
 
     private async Task MaybeScheduleRetryAsync(LiveRoom room)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
         RecordingTarget? target;
         try
         {

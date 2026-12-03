@@ -404,6 +404,9 @@ internal sealed class RecordingSessionWorker
 
             // 分段录制：停录后把所有分片合并成一个文件；合并失败时分片保留并在会话里注明。
             var mergeResult = await MergePartsAsync(CancellationToken.None).ConfigureAwait(false);
+            // 自然收尾合并耗时期间，用户可能已点击停止或关闭窗口：重新复查停止意图，
+            // 避免把已停录的会话继续查开播状态或安排断流续录。
+            userStop = requestedStop || StopRequested;
             int partCount;
             lock (_sync)
             {

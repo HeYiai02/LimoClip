@@ -1074,11 +1074,11 @@ public sealed class RecordingManagerTests
         Assert.Single(harness.Completed);
         Assert.Single(harness.SegmentMerger.Batches);
 
-        // userStop 在收尾入口即已判定为 false（卡死路径），因此会话状态仍为 Failed。
+        // 合并完成后会重新复查 StopRequested：中途收到手动停止后按用户停录收尾（Completed），不再安排续录。
         var stored = await harness.Sessions.GetByIdAsync(sessionId);
         Assert.NotNull(stored);
-        Assert.Equal(RecordingStatus.Failed, stored.Status);
-        Assert.Contains("卡死", stored.ErrorMessage);
+        Assert.Equal(RecordingStatus.Completed, stored.Status);
+        Assert.Null(stored.ErrorMessage);
         Assert.False(harness.Manager.IsRecording(room.Id));
     }
 
@@ -1781,6 +1781,93 @@ public sealed class RecordingManagerTests
         Assert.NotNull(recovered);
         Assert.Equal(RecordingStatus.Failed, recovered!.Status);
         Assert.Equal(3072 + 5120, recovered.FileSizeBytes);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_MultipleActiveRooms_StopsAndFinalizesInParallel()
+    {
+        await using var harness = CreateHarness();
+        await harness.InitializeAsync();
+        harness.SetLive();
+
+        var rooms = Enumerable.Range(0, 3)
+            .Select(i => harness.AddRoom(roomId: $"p{i}", alias: $"并发停录主播{i}", displayNumber: i + 1))
+            .ToArray();
+        foreach (var room in rooms)
+        {
+            await harness.Manager.StartAsync(room);
+        }
+
+        // 屏障会合：3 路必须同时进入合并阶段才会放行；若 DisposeAsync 串行收尾则第 1 路永久卡死并超时。
+        var enteredCount = 0;
+        var allEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.SegmentMerger.BeforeMergeAsync = async () =>
+        {
+            if (Interlocked.Increment(ref enteredCount) >= rooms.Length)
+            {
+                allEntered.TrySetResult(true);
+            }
+
+            await allEntered.Task.ConfigureAwait(false);
+        };
+
+        await harness.Manager.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(rooms.Length, Volatile.Read(ref enteredCount));
+        Assert.Equal(rooms.Length, harness.Completed.Count);
+        Assert.All(rooms, room => Assert.False(harness.Manager.IsRecording(room.Id)));
+    }
+
+    [Fact]
+    public async Task FinalizeAsync_WhenStopRequestedDuringMerge_TreatsAsUserStopWithoutRetry()
+    {
+        await using var harness = CreateHarness();
+        var room = harness.AddRoom();
+        harness.Targets.Set(room.Id, autoRecordEnabled: true);
+        harness.SetLive();
+        await harness.InitializeAsync();
+        await harness.Manager.StartAsync(room);
+        var sessionId = harness.Manager.GetActiveSessionId(room.Id)!.Value;
+        harness.Recorder.RaiseAnchor(harness.Clock.Now);
+        harness.Recorder.RaiseProgress(TimeSpan.FromSeconds(2), 2048, 800);
+
+        var mergeEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseMerge = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.SegmentMerger.BeforeMergeAsync = async () =>
+        {
+            mergeEntered.TrySetResult(true);
+            await releaseMerge.Task.ConfigureAwait(false);
+        };
+
+        // 触发流卡死进入自然收尾（requestedStop: false），并在分片合并阶段挂起。
+        harness.Clock.Advance(TimeSpan.FromSeconds(31));
+        await mergeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var statusCallsBeforeStop = harness.Provider.StatusCalls;
+        var stopTask = Task.Run(() => harness.Manager.StopAsync(room.Id));
+        try
+        {
+            await RecordingManagerHarness.WaitUntilAsync(
+                () => harness.Logs.Any(log => log.Contains("正在停止录制")),
+                timeoutMilliseconds: 5000,
+                message: "等待手动停止置位 StopRequested 超时。");
+        }
+        finally
+        {
+            releaseMerge.TrySetResult(true);
+        }
+
+        await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await RecordingManagerHarness.WaitUntilAsync(() => !harness.Manager.IsRecording(room.Id));
+
+        var stored = await harness.Sessions.GetByIdAsync(sessionId);
+        Assert.NotNull(stored);
+        Assert.Equal(RecordingStatus.Completed, stored!.Status);
+        Assert.Null(stored.ErrorMessage);
+        Assert.Contains(harness.StatusMessages, message => message.Contains("已停止录制"));
+        Assert.DoesNotContain(harness.Logs, log => log.Contains("尝试续录"));
+        Assert.DoesNotContain(harness.StatusMessages, message => message.Contains("准备续录"));
+        Assert.Equal(statusCallsBeforeStop, harness.Provider.StatusCalls);
     }
 
     private static async Task CreateTestVideoAsync(string ffmpegPath, string outputPath)
