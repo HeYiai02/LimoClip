@@ -37,6 +37,12 @@ public sealed class FakeDanmakuClient : IDanmakuClient
     /// <summary>可选的自定义连接行为（优先于 <see cref="ConnectException"/>）。</summary>
     public Func<CancellationToken, Task>? ConnectHandler { get; set; }
 
+    /// <summary>可选的自定义断连钩子，用于把断开收尾卡在半途以验证关闭等待语义。</summary>
+    public Func<Task>? DisconnectHandler { get; set; }
+
+    /// <summary>可选的自定义释放钩子。</summary>
+    public Func<ValueTask>? DisposeHandler { get; set; }
+
     public int ConnectCount => Volatile.Read(ref _connectCount);
 
     public int DisconnectCount => Volatile.Read(ref _disconnectCount);
@@ -68,18 +74,25 @@ public sealed class FakeDanmakuClient : IDanmakuClient
         return Task.CompletedTask;
     }
 
-    public Task DisconnectAsync()
+    public async Task DisconnectAsync()
     {
         Interlocked.Increment(ref _disconnectCount);
         IsConnected = false;
-        return Task.CompletedTask;
+        if (DisconnectHandler is not null)
+        {
+            await DisconnectHandler().ConfigureAwait(false);
+        }
     }
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
+        if (DisposeHandler is not null)
+        {
+            await DisposeHandler().ConfigureAwait(false);
+        }
+
         Interlocked.Increment(ref _disposeCount);
         IsConnected = false;
-        return ValueTask.CompletedTask;
     }
 
     /// <summary>模拟收到一条弹幕。</summary>

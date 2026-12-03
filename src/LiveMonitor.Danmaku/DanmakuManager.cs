@@ -40,6 +40,7 @@ public sealed class DanmakuManager : IAsyncDisposable
 
     private readonly object _gate = new();
     private readonly Dictionary<RoomKey, RoomSession> _sessions = new();
+    private readonly HashSet<Task> _stoppingTasks = new();
 
     private readonly Channel<HighlightEvent> _highlightChannel = Channel.CreateUnbounded<HighlightEvent>(
         new UnboundedChannelOptions
@@ -303,10 +304,12 @@ public sealed class DanmakuManager : IAsyncDisposable
         }
 
         RoomSession[] sessions;
+        Task[] stoppingTasks;
         lock (_gate)
         {
             sessions = _sessions.Values.ToArray();
             _sessions.Clear();
+            stoppingTasks = _stoppingTasks.ToArray();
         }
 
         foreach (var session in sessions)
@@ -334,6 +337,11 @@ public sealed class DanmakuManager : IAsyncDisposable
             }
         }
 
+        if (stoppingTasks.Length > 0)
+        {
+            await AwaitTaskQuietlyAsync(Task.WhenAll(stoppingTasks)).ConfigureAwait(false);
+        }
+
         // 关闭落盘通道并等待队列中剩余的高能事件写入仓储。
         _highlightChannel.Writer.TryComplete();
         await AwaitTaskQuietlyAsync(_highlightPersistenceTask).ConfigureAwait(false);
@@ -342,7 +350,6 @@ public sealed class DanmakuManager : IAsyncDisposable
     /// <summary>由会话句柄 Dispose 调用：引用计数 -1，归零时后台停止连接与批处理。</summary>
     internal void ReleaseHandle(DanmakuSessionHandle handle)
     {
-        RoomSession? sessionToStop = null;
         lock (_gate)
         {
             if (Volatile.Read(ref _disposed) != 0)
@@ -367,14 +374,36 @@ public sealed class DanmakuManager : IAsyncDisposable
             if (lastReference)
             {
                 _sessions.Remove(handle.Key);
-                sessionToStop = session;
+                TrackStoppingSessionLocked(session);
             }
         }
+    }
 
-        if (sessionToStop is not null)
+    /// <summary>
+    /// 必须在持有 <see cref="_gate"/> 时调用：先登记后台停会话任务再释放锁，
+    /// 消除 ReleaseHandle 与 DisposeAsync 之间的空窗，确保退出时等待所有插件客户端彻底释放。
+    /// </summary>
+    private void TrackStoppingSessionLocked(RoomSession session)
+    {
+        Task? stopTask = null;
+        stopTask = Task.Run(async () =>
         {
-            _ = Task.Run(() => StopSessionAsync(sessionToStop));
-        }
+            try
+            {
+                await StopSessionAsync(session).ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    if (stopTask is not null)
+                    {
+                        _stoppingTasks.Remove(stopTask);
+                    }
+                }
+            }
+        });
+        _stoppingTasks.Add(stopTask);
     }
 
     /// <summary>供句柄记录订阅方异常，避免一个坏订阅者打断整个弹幕管线。</summary>

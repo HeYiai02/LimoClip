@@ -573,6 +573,45 @@ public class DanmakuManagerTests
     }
 
     [Fact]
+    public async Task DisposeAsync_ImmediatelyAfterHandleDispose_WaitsForClientDisconnectAndDispose()
+    {
+        await using var harness = new DanmakuManagerHarness();
+        await harness.InitializeAsync();
+
+        var handle = harness.Manager.Acquire(PlatformType.Bilibili, "1001");
+        var client = await WaitForSessionClientAsync(harness);
+
+        var disconnectEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDisconnect = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.DisconnectHandler = async () =>
+        {
+            disconnectEntered.TrySetResult(true);
+            await releaseDisconnect.Task.ConfigureAwait(false);
+        };
+
+        // 释放最后一个句柄后立即 DisposeAsync：管理器必须等待该会话的后台断连与释放全部完成，
+        // 避免返回给 AppServices 后提前卸载插件 ALC 造成竞态。
+        handle.Dispose();
+        await disconnectEntered.Task.WaitAsync(ShortWait);
+
+        var disposeTask = harness.Manager.DisposeAsync().AsTask();
+        try
+        {
+            await Task.Delay(80);
+            Assert.False(disposeTask.IsCompleted, "客户端尚未断连与释放完毕前，DisposeAsync 不得提前返回。");
+            Assert.Equal(0, client.DisposeCount);
+        }
+        finally
+        {
+            releaseDisconnect.TrySetResult(true);
+        }
+
+        await disposeTask.WaitAsync(ShortWait);
+        Assert.Equal(1, client.DisconnectCount);
+        Assert.Equal(1, client.DisposeCount);
+    }
+
+    [Fact]
     public async Task FactoryReturnsNull_LogsAndDoesNotRetry()
     {
         await using var harness = new DanmakuManagerHarness();
