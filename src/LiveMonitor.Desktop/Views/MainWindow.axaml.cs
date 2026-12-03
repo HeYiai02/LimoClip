@@ -58,7 +58,8 @@ public partial class MainWindow : Window
         RoomList.AddHandler(InputElement.PointerPressedEvent, OnRoomPointerPressed, RoutingStrategies.Tunnel);
         RoomList.AddHandler(InputElement.PointerMovedEvent, OnRoomPointerMoved, RoutingStrategies.Tunnel);
         RoomList.AddHandler(InputElement.PointerReleasedEvent, OnRoomPointerReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
-        KeyDown += OnWindowKeyDown;
+        // 窗口级键盘监听走 Tunnel：剪辑台下即使焦点停留在子按钮上，Space 仍由剪辑台优先接管，不被按钮默认点击吞掉。
+        AddHandler(KeyDownEvent, OnWindowKeyDown, RoutingStrategies.Tunnel);
         PointerMoved += OnWindowPointerActivity;
         PointerPressed += OnWindowPointerActivity;
         PointerWheelChanged += OnWindowPointerActivity;
@@ -901,45 +902,56 @@ public partial class MainWindow : Window
             return;
         }
 
-        // V0.4 剪辑台快捷键：Space 播放/暂停、←/→ 5 秒（Shift 1 秒）、I/O 设入出点。
-        if (!viewModel.IsClipStudioVisible || IsTextInputFocused())
+        // V0.4 剪辑台快捷键：Space 播放/暂停、←/→ 5 秒（Shift 1 秒）、I/O 设入出点；
+        // 带 Ctrl/Alt/Meta 修饰键或焦点位于文本/下拉/滑块控件时放行。
+        var shortcut = MainWindowShortcutLogic.ResolveClipStudioShortcut(
+            e.Key,
+            e.KeyModifiers,
+            viewModel.IsClipStudioVisible,
+            IsInteractiveInputFocused(e.Source));
+        if (shortcut == ClipStudioShortcutAction.None)
         {
             return;
         }
 
         var studio = viewModel.ClipStudio;
-        var fine = (e.KeyModifiers & KeyModifiers.Shift) != 0;
-        switch (e.Key)
+        switch (shortcut)
         {
-            case Key.Space:
+            case ClipStudioShortcutAction.PlayPause:
                 studio.PlayPause();
                 e.Handled = true;
                 break;
-            case Key.Left:
-                studio.SeekRelative(false, fine);
+            case ClipStudioShortcutAction.SeekBackwardCoarse:
+                studio.SeekRelative(false, fine: false);
                 e.Handled = true;
                 break;
-            case Key.Right:
-                studio.SeekRelative(true, fine);
+            case ClipStudioShortcutAction.SeekBackwardFine:
+                studio.SeekRelative(false, fine: true);
                 e.Handled = true;
                 break;
-            case Key.I:
+            case ClipStudioShortcutAction.SeekForwardCoarse:
+                studio.SeekRelative(true, fine: false);
+                e.Handled = true;
+                break;
+            case ClipStudioShortcutAction.SeekForwardFine:
+                studio.SeekRelative(true, fine: true);
+                e.Handled = true;
+                break;
+            case ClipStudioShortcutAction.SetIn:
                 studio.SetInFromPosition();
                 e.Handled = true;
                 break;
-            case Key.O:
+            case ClipStudioShortcutAction.SetOut:
                 studio.SetOutFromPosition();
                 e.Handled = true;
                 break;
         }
     }
 
-    /// <summary>焦点在文本输入/下拉框时，不让剪辑台快捷键抢走按键。</summary>
-    private bool IsTextInputFocused()
-    {
-        var focused = FocusManager?.GetFocusedElement();
-        return focused is Avalonia.Controls.TextBox or Avalonia.Controls.ComboBox;
-    }
+    /// <summary>焦点或事件源落在文本输入/下拉框/滑块（含其子元素，如滑块拖拽态 Thumb）时，不让剪辑台快捷键抢走按键。</summary>
+    private bool IsInteractiveInputFocused(object? eventSource)
+        => MainWindowShortcutLogic.IsInteractiveInputElement(FocusManager?.GetFocusedElement())
+           || MainWindowShortcutLogic.IsInteractiveInputElement(eventSource);
 
     private async void OnAddRoom(object? sender, RoutedEventArgs e)
     {
@@ -1207,15 +1219,13 @@ public partial class MainWindow : Window
         try
         {
             await _services.Danmaku.ReloadSettingsAsync();
+            await _viewModel.ApplyDanmakuMasterSettingAsync();
+            _viewModel.SetStatus(MainWindowStatusText.SettingsApplied);
         }
         catch (Exception ex)
         {
             _viewModel.SetStatus(MainWindowStatusText.DanmakuReloadFailed(ex.Message));
-            return;
         }
-
-        await _viewModel.ApplyDanmakuMasterSettingAsync();
-        _viewModel.SetStatus(MainWindowStatusText.SettingsApplied);
     }
 
     private void OnClearHighlightEvents(object? sender, RoutedEventArgs e)
@@ -1274,7 +1284,9 @@ public partial class MainWindow : Window
 
     private void OnToggleSidebar(object? sender, RoutedEventArgs e)
     {
-        if (_viewModel?.IsRecordingCenterVisible == true)
+        if (!MainWindowShortcutLogic.CanToggleSidebar(
+            _viewModel?.IsRecordingCenterVisible == true,
+            _viewModel?.IsClipStudioVisible == true))
         {
             return;
         }
