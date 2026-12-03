@@ -218,56 +218,56 @@
 ### 3.1 [P1] 分片时间轴偏移对齐首帧 `_anchorUtc`、兼顾流内时间戳去重与跳段弹幕空档识别
 * **定位**：`src/LiveMonitor.Media/Recording/RecordingSessionWorker.cs`（`CaptureCurrentPart`）、`SegmentMerger.cs`（`SegmentOverlapPlanner`）、`SegmentOffsetMap.cs`
 * **修复动作**：
-  - [ ] `RecordingSessionWorker` 在新分片起流成功或首帧到达时记录分片起点，计算 `StartOffset` 时优先以 `_anchorUtc ?? _recordingStartUtc` 为零点基准，与 `.jsonl` 弹幕及高能偏移对齐。
-  - [ ] `SegmentOverlapPlanner.ComputeStartTrims` 当墙钟算出的 `overlap <= MinimumTrimSeconds` 但相邻两段均具备连续有效的 `SourceTimelineStartSeconds` 且流内时间戳显示存在回退重叠时，取流内重叠量兜底裁剪 CDN 缓存 GOP。
-  - [ ] `SegmentOffsetMap` 新增 `TryMapOffset(TimeSpan originalOffset, out TimeSpan mappedOffset, out bool isInSkippedGap)`：高能标记跳转继续使用 `MapOffset`（贴合接缝），而剪辑台弹幕映射过滤掉 `isInSkippedGap == true` 的孤立跳段弹幕，防止损坏分片跳过处单帧堆积数百条弹幕。
+  - [x] `RecordingSessionWorker` 在新分片起流成功或首帧到达时记录分片起点，计算 `StartOffset` 时优先以 `_anchorUtc ?? _recordingStartUtc` 为零点基准，与 `.jsonl` 弹幕及高能偏移对齐。
+  - [x] `SegmentOverlapPlanner.ComputeStartTrims` 当墙钟算出的 `overlap <= MinimumTrimSeconds` 但相邻两段均具备连续有效的 `SourceTimelineStartSeconds` 且流内时间戳显示存在回退重叠时，取流内重叠量兜底裁剪 CDN 缓存 GOP。
+  - [x] `SegmentOffsetMap` 新增 `TryMapOffset(TimeSpan originalOffset, out TimeSpan mappedOffset, out bool isInSkippedGap)`：高能标记跳转继续使用 `MapOffset`（贴合接缝），而剪辑台弹幕映射过滤掉 `isInSkippedGap == true` 的孤立跳段弹幕，防止损坏分片跳过处单帧堆积数百条弹幕。
 * **回归单测（`SegmentOverlapPlannerTests.cs`、`ClipStudioPresentationLogicTests.cs`）**：
-  - [ ] `ComputeStartTrims_WallClockNoOverlapButStreamPtsOverlaps_TrimsDuplicateGop`
-  - [ ] `MapDanmakuOffsets_WhenMiddleSegmentSkipped_DropsGapDanmakuInsteadOfPilingAtSeam`
+  - [x] `ComputeStartTrims_WallClockNoOverlapButStreamPtsOverlaps_TrimsDuplicateGop`
+  - [x] `MapDanmakuOffsets_WhenMiddleSegmentSkipped_DropsGapDanmakuInsteadOfPilingAtSeam`
 
 ### 3.2 [P2] `RecordingSessionWorker` 弹幕句柄退订与卡死分支 `_jsonl` 原子释放
 * **定位**：`src/LiveMonitor.Media/Recording/RecordingSessionWorker.cs`（`DetachDanmaku`、`MonitorAsync`、`FinalizeAsync`）
 * **修复动作**：
-  - [ ] `DetachDanmaku()` 在 `handle.Dispose()` 前先执行 `handle.MessagesReceived -= OnDanmakuBatch;`。
-  - [ ] 抽出 `CloseDanmakuRecorderAsync()`：先 `DetachDanmaku()`，再用 `Interlocked.Exchange(ref _jsonl, null)` 原子取出并 `DisposeAsync()`，供 `CleanupStartFailureAsync`、`MonitorAsync`（卡死分支）与 `FinalizeAsync` 统一复用。
+  - [x] `DetachDanmaku()` 在 `handle.Dispose()` 前先执行 `handle.MessagesReceived -= OnDanmakuBatch;`。
+  - [x] 抽出 `CloseDanmakuRecorderAsync()`：先 `DetachDanmaku()`，再用 `Interlocked.Exchange(ref _jsonl, null)` 原子取出并 `DisposeAsync()`，供 `CleanupStartFailureAsync`、`MonitorAsync`（卡死分支）与 `FinalizeAsync` 统一复用。
 
 ### 3.3 [P2] `MainWindowViewModel._wiredTiles` 退订清理，消除长生命周期窗格引用滞留
 * **定位**：`src/LiveMonitor.Desktop/ViewModels/MainWindowViewModel.cs`（`WireTileInteractions`、`DisposePlayers`）
 * **修复动作**：
-  - [ ] 新增 `UnwireTileInteractions(IRootDock? layout)`，退订 `FocusRequested` / `RemoveRequested` / `SwapRequested` 并从 `_wiredTiles` 移除，在 `DisposePlayers` 与 `RemoveRoomFromWorkspaceAsync` 中调用。
+  - [x] 新增 `UnwireTileInteractions(IRootDock? layout)`，退订 `FocusRequested` / `RemoveRequested` / `SwapRequested` 并从 `_wiredTiles` 移除，在 `DisposePlayers` 与 `RemoveRoomFromWorkspaceAsync` 中调用。
 
 ### 3.4 [P2] 全局静音快照 `_masterMuteSnapshot` 改为按 `LiveRoomId` 索引
 * **定位**：`src/LiveMonitor.Desktop/ViewModels/MainWindowViewModel.cs`（`ToggleMasterMute`）
 * **修复动作**：
-  - [ ] 将 `_masterMuteSnapshot` 从 `Dictionary<string, bool>`（按 `PaneId`）改为 `Dictionary<Guid, bool>`（按 `LiveRoomId`），焦点浮层单独用 `bool _masterMuteFocusWasMuted` 记录；全局静音开启期间新加入或互换的窗格默认保持静音。
+  - [x] 将 `_masterMuteSnapshot` 从 `Dictionary<string, bool>`（按 `PaneId`）改为 `Dictionary<Guid, bool>`（按 `LiveRoomId`），焦点浮层单独用 `bool _masterMuteFocusWasMuted` 记录；全局静音开启期间新加入或互换的窗格默认保持静音。
 
 ### 3.5 [P2] 主窗口 `async void` 异常兜底与 `DanmakuManager` 事件退订
 * **定位**：`src/LiveMonitor.Desktop/ViewModels/MainWindowViewModel.cs`（`StartRoomStatusMonitor`、`OnTileSwapRequested`、`OnTileRemoveRequested`、`Dispose`）
 * **修复动作**：
-  - [ ] `_roomStatusTimer.Tick` 及窗格交互丢弃任务统一包入带 `try/catch (Exception)` 的私有包装方法。
-  - [ ] `Dispose()` 中在 `_services.Dispose()` 之前退订 `_services.Danmaku.HighlightTriggered -= OnDanmakuHighlightTriggered` 与 `_services.Danmaku.UnicycleBlockedUserCountChanged -= SetUnicycleBlockedUserCount`。
+  - [x] `_roomStatusTimer.Tick` 及窗格交互丢弃任务统一包入带 `try/catch (Exception)` 的私有包装方法。
+  - [x] `Dispose()` 中在 `_services.Dispose()` 之前退订 `_services.Danmaku.HighlightTriggered -= OnDanmakuHighlightTriggered` 与 `_services.Danmaku.UnicycleBlockedUserCountChanged -= SetUnicycleBlockedUserCount`。
 
 ### 3.6 [P2] `ClipStudioViewModel` 边录边剪快捷设点上界对齐 `SafeClipDuration` 及初期选区自动展开
 * **定位**：`src/LiveMonitor.Desktop/ViewModels/ClipStudioViewModel.cs`（`SetInFromPosition`、`SetOutFromPosition`、`JumpToHighlight`、`LiveSessionSyncHost.ApplyProgress`）
 * **修复动作**：
-  - [ ] `SetInFromPosition`、`SetOutFromPosition` 与 `JumpToHighlight` 将 `_duration` 替换为 `ClipSelectionLogic.UpperBound(IsLiveSession, SafeClipDuration, _duration)`。
-  - [ ] 当刚进入边录边剪时因前 5 秒缓冲导致 `_outPoint == TimeSpan.Zero`，首次同步使 `SafeClipDuration >= ClipSelectionLogic.MinSelection` 时自动将选区扩展为 `[0, SafeClipDuration]`。
+  - [x] `SetInFromPosition`、`SetOutFromPosition` 与 `JumpToHighlight` 将 `_duration` 替换为 `ClipSelectionLogic.UpperBound(IsLiveSession, SafeClipDuration, _duration)`。
+  - [x] 当刚进入边录边剪时因前 5 秒缓冲导致 `_outPoint == TimeSpan.Zero`，首次同步使 `SafeClipDuration >= ClipSelectionLogic.MinSelection` 时自动将选区扩展为 `[0, SafeClipDuration]`。
 
 ### 3.7 [P2] `MainWindow.axaml.cs` 剪辑台侧栏按钮拦截、Tunnel 快捷键修饰键过滤与 `OnSettings` 异常保护
 * **定位**：`src/LiveMonitor.Desktop/Views/MainWindow.axaml.cs`
 * **修复动作**：
-  - [ ] `OnToggleSidebar` 改为 `if (_viewModel?.IsRecordingCenterVisible == true || _viewModel?.IsClipStudioVisible == true) return;`。
-  - [ ] 剪辑台快捷键在存在 `KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta` 时放行不拦截，并改用 `RoutingStrategies.Tunnel` 注册窗口级按键监听（过滤 `TextBox` / `ComboBox` / `Slider` 拖拽态），避免子按钮吞掉 `Space`。
-  - [ ] `OnSettings` 将末尾 `await _viewModel.ApplyDanmakuMasterSettingAsync();` 一并移入 `try/catch` 块内。
+  - [x] `OnToggleSidebar` 改为 `if (_viewModel?.IsRecordingCenterVisible == true || _viewModel?.IsClipStudioVisible == true) return;`。
+  - [x] 剪辑台快捷键在存在 `KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta` 时放行不拦截，并改用 `RoutingStrategies.Tunnel` 注册窗口级按键监听（过滤 `TextBox` / `ComboBox` / `Slider` 拖拽态），避免子按钮吞掉 `Space`。
+  - [x] `OnSettings` 将末尾 `await _viewModel.ApplyDanmakuMasterSettingAsync();` 一并移入 `try/catch` 块内。
 
 ### 3.8 [P2] CI 工作流 `tools/` 缓存键纳入 `tools/cacert.crt` 并避免多工程 `.trx` 同名覆盖
 * **定位**：`.github/workflows/ci.yml`
 * **修复动作**：
-  - [ ] 将 `tools` 缓存键改为 `tools-win-${{ hashFiles('scripts/fetch-tools.ps1', 'tools/cacert.crt') }}`，防止单独更新受 Git 跟踪的 `cacert.crt` 后被旧缓存解压覆盖。
-  - [ ] 将 `--logger "trx;LogFileName=test-results.trx"` 改为 `--logger trx`（由 vstest 按工程名与时间戳自动生成唯一文件名，上传通配符 `**/TestResults/*.trx` 保持不变）。
+  - [x] 将 `tools` 缓存键改为 `tools-win-${{ hashFiles('scripts/fetch-tools.ps1', 'tools/cacert.crt') }}`，防止单独更新受 Git 跟踪的 `cacert.crt` 后被旧缓存解压覆盖。
+  - [x] 将 `--logger "trx;LogFileName=test-results.trx"` 改为 `--logger trx`（由 vstest 按工程名与时间戳自动生成唯一文件名，上传通配符 `**/TestResults/*.trx` 保持不变）。
 
 ### 3.9 [P2] 消除重连策略命名歧义与整理 `Desktop/ViewModels/` 平铺文件目录（可选清洁项）
-* **定位**：`src/LiveMonitor.Desktop/Services/ReconnectPolicy.cs`、`src/LiveMonitor.Desktop/ViewModels/`
+* **定位**：`src/LiveMonitor.Desktop/Services/PlayerReconnectPolicy.cs`、`src/LiveMonitor.Desktop/ViewModels/`
 * **修复动作**：
-  - [ ] 将播放器专用的 `ReconnectPolicy` 重命名为 `PlayerReconnectPolicy`（与 `DanmakuReconnectPolicy` 明确区分）。
-  - [ ] 按需将 `Desktop/ViewModels/` 下 59 个平铺文件按领域归入 `ClipStudio/`、`Settings/`、`Recording/`、`Workspace/` 子文件夹（保持文件内 `namespace LiveMonitor.Desktop.ViewModels;` 不变，零侵入免改全局引用）。
+  - [x] 将播放器专用的 `ReconnectPolicy` 重命名为 `PlayerReconnectPolicy`（与 `DanmakuReconnectPolicy` 明确区分）。
+  - [ ] 按需将 `Desktop/ViewModels/` 下 59 个平铺文件按领域归入 `ClipStudio/`、`Settings/`、`Recording/`、`Workspace/` 子文件夹（保持文件内 `namespace LiveMonitor.Desktop.ViewModels;` 不变，零侵入免改全局引用；按本次约定跳过）。

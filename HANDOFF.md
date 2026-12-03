@@ -1,12 +1,13 @@
-# 交接文档 — PR1 / PR2 已完成，PR3 待另起分支推进
+# 交接文档 — PR1 / PR2 / PR3 已全部完成
 
-更新时间：2026-12-03。接手者请先读根目录 `AGENTS.md`（构建环境、测试纪律、文件约定），本文件记录当前状态、已验证结论与剩余路线图。
+更新时间：2026-12-03。接手者请先读根目录 `AGENTS.md`（构建环境、测试纪律、文件约定），本文件记录当前状态、已验证结论与真机冒烟项。
 
 ## 一句话现状
 
-- 工作区 **`E:\code\limoclip`**（2026-12-03 从 `E:\code\liveSurveilance` 迁移，原目录仅作只读备份），分支 `feat/pr1-p0-fixes`（基于 `main` `8788aaf`）。
-- 深度 Code Review 清单的 **PR1（8 项 P0）**、**PR2（12 项 P1）** 以及顺手发现的 **6 平台过期 Cookie 自动降级修复** 已全部按 TDD（先红后绿）修完并提交，Release 全量构建 0 错误、五套全量测试 **3383 / 3383 通过**（Danmaku 126、Platforms 902、Media 309、Data 38、Desktop 2008）。
-- 下一步：先通过 PR 将 `feat/pr1-p0-fixes` 合并入 `main`，随后基于最新 `main` 另起分支按 `docs/LimoClip 深度 Code Review 修复与回归测试清单.md` 执行 **PR3（`3.1`–`3.8`；`3.9` 按需评估）**。
+- 工作区 **`E:\code\limoclip`**（2026-12-03 从 `E:\code\liveSurveilance` 迁移，原目录仅作只读备份），当前分支 `feat/pr3-p2-fixes`（基于 `main` `a9d6282`）。
+- 深度 Code Review 清单的 **PR1（8 项 P0）**、**PR2（12 项 P1）**、**6 平台过期 Cookie 自动降级修复**（均已合入 `main` `a9d6282`）以及 **PR3（`3.1`–`3.8` 全部 + `3.9` 重命名）** 已全部完成，Release 全量构建 0 错误、五套全量测试 **3416 / 3416 通过**（Danmaku 126、Platforms 902、Media 315、Data 38、Desktop 2035）。
+- 唯一未执行的条目为 `3.9` 可选的 `Desktop/ViewModels/` 59 文件目录整理（按默认范围跳过）。
+- 下一步：按真机冒烟清单复核 UI 交互项后，将 `feat/pr3-p2-fixes` 合并入 `main`。
 
 ## 先用 3 条命令确认现状
 
@@ -14,7 +15,7 @@
 # 构建（本机没有全局 dotnet，统一走仓库内便携 SDK）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 build LiveMonitor.sln -c Release --no-restore
 
-# 全量测试（约 2 分钟，期望 3383 通过 / 0 失败）
+# 全量测试（约 2 分钟，期望 3416 通过 / 0 失败）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 test LiveMonitor.sln -c Release --no-build
 
 # 核对工作区改动量（应无 CRLF churn）
@@ -62,13 +63,16 @@ git diff --ignore-cr-at-eol --stat
 - **2.1 行为契约变化**：单分片 `FfmpegSegmentMerger.MergeAsync` 现在同样调用 `ffmpeg` 探测真实时长并拒绝损坏单分片，`SegmentMergerTests` 两个旧用例已改为传入真实测试 mkv + `_ffmpegPath`。
 - **2.8 行为契约变化**：`FinalizeAsync` 在合并期间收到停止请求后按用户停止收尾（`Completed`，不安排续录），`ManualStop_DuringStallFinalize_SuppressesRetryScheduling` 断言已对齐该契约。
 - **B 站 Cookie 降级语义（`7d12a79`）**：`/x/web-interface/nav` 明确未登录时直接降级游客（`uid = 0` 且不带失效 Cookie）；若缓存期内登录态被吊销，握手失败自动回退游客重连一次，回退仍失败则重抛原始异常。
+- **3.1 行为契约变化**：`SegmentOffsetMap.TryMapOffset` 将落在被跳过分片空档的偏移标记为 `isInSkippedGap = true`，剪辑台弹幕映射（`ClipStudioPresentationLogic.MapDanmakuOffsets`）会过滤空档弹幕而高能标记（`ProjectHighlights`）继续用 `MapOffset` 贴合接缝；`ClipStudioViewModelTests.OpenSession_AppliesSegmentOffsetMap_ToDanmakuAndHighlights` 已同步更新以覆盖早段保留、空档过滤与第二段前移三种情况。
+- **3.7 视图层逻辑抽离**：主窗口侧栏拦截与剪辑台快捷键修饰键规则已抽到 `Views/MainWindowShortcutLogic.cs`（`MainWindowShortcutLogicTests` 18 用例覆盖），`MainWindow.axaml.cs` 的 Tunnel 监听、`TextBox/ComboBox/Slider` 焦点放行与 `OnSettings` 异常兜底需在桌面端做人工冒烟。
 
 ## 真机冒烟（合并前/后建议按需验收）
 
-- 剪辑台：录制中反复刷新 / 切场次不丢选区与 ASR；边录边剪同步期间切离线不闪回；结束录制后切离线恢复位置、首帧暂停时弹幕不滚动、关闭无残留声音/定时器（`1.1`、`1.2`、`1.7`、`1.8`、`2.7`）。
-- 播放器与焦点全屏：多路播放与电平条正常（`2.4`）；焦点全屏进出、快速退出无错误提示、浮层内刷新/重连可用（`2.11`）；多路高 GPU 负载降档后缩放窗口不回升原画（`2.10`）。
+- 剪辑台：录制中反复刷新 / 切场次不丢选区与 ASR；边录边剪同步期间切离线不闪回；刚开录前 5 秒进入边录边剪后自动展开选区、快捷设点与高能跳转不越过安全缓冲线（`3.6`）；结束录制后切离线恢复位置、首帧暂停时弹幕不滚动、关闭无残留声音/定时器（`1.1`、`1.2`、`1.7`、`1.8`、`2.7`）。
+- 剪辑台快捷键与主窗口交互：剪辑台视图下顶栏侧栏按钮被拦截不切出侧栏；点击子按钮后按 `Space` 正常播放/暂停；`Ctrl+I` / `Alt+Left` 等组合键不被剪辑台抢占；在文本框/下拉框/滑块上操作方向键与空格不受干扰；设置弹窗关闭后弹幕热更新正常（`3.7`）。
+- 播放器、静音与焦点全屏：多路播放与电平条正常（`2.4`）；开启全局静音 → 拖拽互换房间或新增房间 → 解除全局静音后按原房间恢复静音态且新增房间不误开声（`3.4`）；焦点全屏进出、快速退出无错误提示、浮层内刷新/重连可用（`2.11`）；多路高 GPU 负载降档后缩放窗口不回升原画（`2.10`）。
 - 布局与自由画布：4 格 ↔ 1 主 3 副 ↔ 自定义比例互切保留拓扑与比例（`1.6`）；平铺 ↔ 自由画布快速连点不闪退、平铺下直接点「画中画」能切入自由画布并套用布局、切回平铺后分隔条可拖动（`2.12`）。
-- 录制与平台：多路同时录制关闭主窗口可正常收尾；单/多分片合并及删除历史行无 `.partNNN`/`.offsets.json` 残留（`1.4`、`1.5`、`2.1`–`2.3`、`2.8`）；B 站/斗鱼/抖音断网重连及过期 Cookie 自动降级正常（`1.3`、`2.5`、`2.6`、`2.9`、`7d12a79`）。
+- 录制与平台：多路同时录制关闭主窗口可正常收尾；分段录制首帧对齐、流内重复 GOP 去重、跳段弹幕空档过滤及删除历史行无 `.partNNN`/`.offsets.json` 残留（`1.4`、`1.5`、`2.1`–`2.3`、`2.8`、`3.1`、`3.2`）；B 站/斗鱼/抖音断网重连及过期 Cookie 自动降级正常（`1.3`、`2.5`、`2.6`、`2.9`、`7d12a79`）。
 - 详细清单：`docs/qa-smoke-checklist.md`。
 
 ## 已知坑 / 测试基建经验
@@ -85,14 +89,16 @@ git diff --ignore-cr-at-eol --stat
 - 原因目录 `E:\code\liveSurveilance` 在 Antigravity IDE 命令环境内无法启动该目录下的 exe（`0x8007045A` / `0xC0000142`）；整体迁移至干净目录 **`E:\code\limoclip`** 后构建与全量测试完全正常。原目录仅作只读备份。
 - `scripts/dev-dotnet.ps1` 按「`LIMOCLIP_DOTNET` > 仓内 `.dotnet` > `%LOCALAPPDATA%\LimoClip\dotnet` > PATH」自动探测 `--version` 回退。
 
-## PR3 路线图（9 项 P1/P2，待基于最新 `main` 另起分支推进）
+## PR3 明细（`3.1`–`3.8` + `3.9` 重命名，分支 `feat/pr3-p2-fixes`）
 
-1. `3.1` [P1] 分片时间轴偏移对齐首帧 `_anchorUtc`、流内时间戳去重与跳段弹幕空档识别（`RecordingSessionWorker.cs`、`SegmentMerger.cs`、`SegmentOffsetMap.cs`）。
-2. `3.2` [P2] `RecordingSessionWorker` 弹幕句柄退订与卡死分支 `_jsonl` 原子释放。
-3. `3.3` [P2] `MainWindowViewModel._wiredTiles` 退订清理。
-4. `3.4` [P2] 全局静音快照改为按 `LiveRoomId` 索引。
-5. `3.5` [P2] 主窗口 `async void` 异常兜底与 `DanmakuManager` 事件退订。
-6. `3.6` [P2] `ClipStudioViewModel` 边录边剪快捷设点上界对齐 `SafeClipDuration` 及初期选区自动展开。
-7. `3.7` [P2] `MainWindow.axaml.cs` 剪辑台侧栏按钮拦截、Tunnel 快捷键修饰键过滤、`OnSettings` 异常保护。
-8. `3.8` [P2] CI `tools/` 缓存键纳入 `tools/cacert.crt`，避免多工程 `.trx` 同名覆盖。
-9. `3.9` [P2] 消除重连策略命名歧义（`ReconnectPolicy` → `PlayerReconnectPolicy`）及可选的 `Desktop/ViewModels/` 目录整理（建议拆独立纯重构 PR 或跳过目录搬迁）。
+| 编号 | Commit | 关键改动 | 回归测试 |
+| --- | --- | --- | --- |
+| 3.1 | `3bc5dd3` | `RecordingSessionWorker` 对齐各分片首帧锚点并以 `_anchorUtc ?? _recordingStartUtc` 为零点；`SegmentOverlapPlanner` 补充流内 PTS 重叠兜底裁剪；`SegmentOffsetMap` 新增 `TryMapOffset`、`ClipStudioPresentationLogic.MapDanmakuOffsets` 过滤跳段空档弹幕 | `SegmentOverlapPlannerTests`、`SegmentOffsetMapTests`、`RecordingSessionWorkerTests`、`ClipStudioPresentationLogicTests`（+5，更新 1 处旧集成断言） |
+| 3.2 | `f1d2151` | `RecordingSessionWorker.DetachDanmaku` 释放前先退订 `MessagesReceived`；抽出 `CloseDanmakuRecorderAsync` 用 `Interlocked.Exchange` 原子释放 `_jsonl` 并保留已写入计数，供启动失败、卡死分支与 `FinalizeAsync` 复用 | `RecordingSessionWorkerTests`（+2） |
+| 3.3 | `b576091` | `MainWindowViewModel` 新增 `UnwireTileInteractions`/`UnwireTileInteraction`，在 `DisposePlayers`、`RemoveRoomFromWorkspaceAsync` 与 `Dispose` 中退订 `FocusRequested`/`RemoveRequested`/`SwapRequested` 并清理 `_wiredTiles` | `MainWindowViewModelTests`（+1） |
+| 3.4 | `9029725` | `MainWindowViewModel._masterMuteSnapshot` 改按 `LiveRoomId` 索引，焦点浮层改用 `_masterMuteFocusWasMuted`；全局静音期间互换/新增/重建/起播窗格保持静音 | `MainWindowViewModelTests`（+2） |
+| 3.5 | `2dcfc2d` | `MainWindowViewModel` 新增 `RunSafeAsync` 消除 `_roomStatusTimer.Tick` 的 `async void` 并兜底窗格交互丢弃任务异常；`Dispose` 在 `_services.Dispose()` 前退订 `DanmakuManager` 两个事件 | `MainWindowViewModelTests`（+3） |
+| 3.6 | `ae7b2e8` | `ClipStudioViewModel` 的 `SetInFromPosition`/`SetOutFromPosition`/`JumpToHighlight` 对齐 `ClipSelectionLogic.UpperBound`；`LiveSessionSyncHost.ApplyProgress` 在初期 `_outPoint == 0` 且首次建立安全区时自动展开选区为 `[0, SafeClipDuration]` | `ClipStudioViewModelTests`（+2） |
+| 3.7 | `2f74e2c` | 抽离 `MainWindowShortcutLogic`；`MainWindow.axaml.cs` 在剪辑台拦截侧栏按钮、改用 `RoutingStrategies.Tunnel` 监听窗口键盘事件并过滤 `Ctrl/Alt/Meta` 与 `TextBox/ComboBox/Slider`、`OnSettings` 将 `ApplyDanmakuMasterSettingAsync` 纳入 `try/catch` | `MainWindowShortcutLogicTests`（+18） |
+| 3.8 | `f6d55ac` | `.github/workflows/ci.yml` 的 `tools` 缓存键纳入 `tools/cacert.crt`，测试日志改为 `--logger trx` 避免多工程 `.trx` 同名覆盖 | CI 工作流配置检查 |
+| 3.9 | `068fe5c` | 将 `ReconnectPolicy` 及对应测试/文档引用重命名为 `PlayerReconnectPolicy`；跳过可选的 `Desktop/ViewModels/` 59 文件目录整理 | 全量 3416 测试回归 |
