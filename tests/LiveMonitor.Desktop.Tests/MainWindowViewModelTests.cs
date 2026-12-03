@@ -1,3 +1,4 @@
+using System.Reflection;
 using LiveMonitor.Core.Entities;
 using LiveMonitor.Core.Enums;
 using LiveMonitor.Desktop.ViewModels;
@@ -414,4 +415,76 @@ public sealed class MainWindowViewModelTests
                 Assert.False(viewModel.IsDirty);
                 Assert.StartsWith("已载入方案「默认方案」", viewModel.StatusText, StringComparison.Ordinal);
             });
+
+    [Fact]
+    public Task RebuildAndRemoveRoom_UnwiresOldTilesAndClearsWiredTilesSet() =>
+        ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context =>
+            {
+                await ViewModelTestHarness.AddRoomAsync(context, 1, "甲", roomId: "cs_wire_1");
+                await ViewModelTestHarness.AddRoomAsync(context, 2, "乙", roomId: "cs_wire_2");
+                await ViewModelTestHarness.AddRoomAsync(context, 3, "丙", roomId: "cs_wire_3");
+            },
+            async (context, viewModel) =>
+            {
+                var r1 = viewModel.Rooms.Single(item => item.Room.RoomId == "cs_wire_1");
+                var r2 = viewModel.Rooms.Single(item => item.Room.RoomId == "cs_wire_2");
+                var r3 = viewModel.Rooms.Single(item => item.Room.RoomId == "cs_wire_3");
+
+                await viewModel.AddRoomToWorkspaceAsync(r1.Id, startPlayback: false);
+                await viewModel.AddRoomToWorkspaceAsync(r2.Id, startPlayback: false);
+                var wiredSet = GetWiredTiles(viewModel);
+                var beforeRebuild = viewModel.WorkspaceTiles.ToList();
+                Assert.Equal(beforeRebuild.Count, wiredSet.Count);
+
+                // 添加第 3 路触发自动适配重建布局，旧窗格应全部退订并移出 _wiredTiles。
+                await viewModel.AddRoomToWorkspaceAsync(r3.Id, startPlayback: false);
+                var afterRebuild = viewModel.WorkspaceTiles.ToList();
+                Assert.Equal(afterRebuild.Count, wiredSet.Count);
+                foreach (var oldTile in beforeRebuild)
+                {
+                    Assert.DoesNotContain(oldTile, wiredSet);
+                    AssertTileEventsCleared(oldTile);
+                }
+
+                // 自由布局分支移除单个窗格时，也应退订该窗格并移出 _wiredTiles。
+                viewModel.ToggleFreeformMode();
+                Assert.True(viewModel.IsFreeformMode);
+                var target = afterRebuild.First(tile => tile.HasRoom);
+                await viewModel.RemoveRoomFromWorkspaceAsync(target);
+                Assert.DoesNotContain(target, wiredSet);
+                AssertTileEventsCleared(target);
+
+                // Dispose 后 _wiredTiles 必须全部清空，剩余窗格全部退订。
+                var remaining = viewModel.WorkspaceTiles.ToList();
+                viewModel.Dispose();
+                Assert.Empty(wiredSet);
+                foreach (var tile in remaining)
+                {
+                    AssertTileEventsCleared(tile);
+                }
+            });
+
+    private static HashSet<RoomTileViewModel> GetWiredTiles(MainWindowViewModel viewModel)
+    {
+        var field = typeof(MainWindowViewModel).GetField("_wiredTiles", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(field);
+        return Assert.IsType<HashSet<RoomTileViewModel>>(field!.GetValue(viewModel));
+    }
+
+    private static void AssertTileEventsCleared(RoomTileViewModel tile)
+    {
+        foreach (var eventName in new[]
+        {
+            nameof(RoomTileViewModel.FocusRequested),
+            nameof(RoomTileViewModel.RemoveRequested),
+            nameof(RoomTileViewModel.SwapRequested),
+        })
+        {
+            var field = typeof(RoomTileViewModel).GetField(eventName, BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(field);
+            Assert.Null(field!.GetValue(tile));
+        }
+    }
 }

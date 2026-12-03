@@ -1218,6 +1218,32 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         }
     }
 
+    /// <summary>退订并移出指定布局下所有窗格的交互事件，防止已重建/移除的窗格继续滞留在 _wiredTiles 中。</summary>
+    private void UnwireTileInteractions(IRootDock? layout)
+    {
+        if (layout is null)
+        {
+            return;
+        }
+
+        foreach (var tile in WorkspaceDockBuilder.EnumerateTiles(layout))
+        {
+            UnwireTileInteraction(tile);
+        }
+    }
+
+    private void UnwireTileInteraction(RoomTileViewModel tile)
+    {
+        if (!_wiredTiles.Remove(tile))
+        {
+            return;
+        }
+
+        tile.FocusRequested -= OnTileFocusRequested;
+        tile.RemoveRequested -= OnTileRemoveRequested;
+        tile.SwapRequested -= OnTileSwapRequested;
+    }
+
     private void OnTileSwapRequested(object? sender, RoomTileViewModel target)
     {
         if (sender is RoomTileViewModel source)
@@ -1784,6 +1810,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         if (IsFreeformMode || Layout is null)
         {
             _players.RemovePlayer(tile);
+            UnwireTileInteraction(tile);
             tile.ClearRoom();
 
             // 自由布局：窗格挂在 FreeformCanvas 上，改 Dock 模型并让画布同步即可，不重建 Dock 宿主。
@@ -1825,6 +1852,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
 
         ExitFocus();
         DisposePlayers(Layout);
+        UnwireTileInteraction(tile);
         DetachLayoutTracking();
         tile.ClearRoom();
 
@@ -2212,6 +2240,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
         ExitFocus();
         DetachLayoutTracking();
         DisposePlayers(Layout);
+        foreach (var tile in _wiredTiles.ToArray())
+        {
+            UnwireTileInteraction(tile);
+        }
+
         _players.Dispose();
         SystemStatus.Dispose();
 
@@ -2588,6 +2621,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
             return;
         }
 
+        UnwireTileInteractions(layout);
         foreach (var tile in WorkspaceDockBuilder.EnumerateTiles(layout))
         {
             _players.RemovePlayer(tile);
