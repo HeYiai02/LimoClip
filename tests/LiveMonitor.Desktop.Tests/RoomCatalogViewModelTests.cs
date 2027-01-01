@@ -32,6 +32,8 @@ public sealed class RoomCatalogViewModelTests
 
         public int SyncDanmakuCount { get; private set; }
 
+        public Dictionary<Guid, bool?> ActiveLiveStatuses { get; } = new();
+
         public void SetStatus(string message) => Statuses.Add(message);
 
         public void MarkDirty() => MarkDirtyCount++;
@@ -39,6 +41,9 @@ public sealed class RoomCatalogViewModelTests
         public void NotifyWorkspaceSummaryChanged() => NotifyWorkspaceSummaryCount++;
 
         public void RefreshRecordingCenterLiveStatuses() => RefreshRecordingCenterCount++;
+
+        public bool? TryGetActiveLiveStatus(Guid roomId) =>
+            ActiveLiveStatuses.TryGetValue(roomId, out var live) ? live : null;
 
         public Task<bool> TryStopRecordingForDeleteAsync(LiveRoom room, CancellationToken ct)
         {
@@ -365,6 +370,52 @@ public sealed class RoomCatalogViewModelTests
         });
 
     [Fact]
+    public Task RefreshLiveStatusesAsync_WhenHostReportsActiveStatus_SkipsRemoteProviderQuery() =>
+        ViewModelTestHarness.RunServicesAsync(nameof(RefreshLiveStatusesAsync_WhenHostReportsActiveStatus_SkipsRemoteProviderQuery), async context =>
+        {
+            var queriedRoomIds = new System.Collections.Concurrent.ConcurrentBag<string>();
+            context.Services.Platforms.ReplaceProvider(new StubLiveProvider(PlatformType.Bilibili, roomId =>
+            {
+                queriedRoomIds.Add(roomId);
+                return new LiveMonitor.Core.Models.RoomStatus(roomId, PlatformType.Bilibili, "标题", "主播", roomId == "2002", []);
+            }));
+
+            var playingRoom = new LiveRoom
+            {
+                Id = Guid.NewGuid(),
+                DisplayNumber = 1,
+                Platform = PlatformType.Bilibili,
+                RoomId = "2001",
+                RawUrl = "https://live.bilibili.com/2001",
+                Alias = "已在播房间",
+                CreatedAt = DateTime.UtcNow
+            };
+            var idleRoom = new LiveRoom
+            {
+                Id = Guid.NewGuid(),
+                DisplayNumber = 2,
+                Platform = PlatformType.Bilibili,
+                RoomId = "2002",
+                RawUrl = "https://live.bilibili.com/2002",
+                Alias = "未放入工作区房间",
+                CreatedAt = DateTime.UtcNow
+            };
+            await context.Services.Rooms.AddAsync(playingRoom);
+            await context.Services.Rooms.AddAsync(idleRoom);
+
+            var host = new FakeRoomCatalogHost();
+            host.ActiveLiveStatuses[playingRoom.Id] = true;
+            var catalog = CreateCatalog(context, host);
+            await catalog.ReloadRoomsAsync(CancellationToken.None);
+
+            await catalog.RefreshLiveStatusesAsync();
+
+            Assert.Equal(["2002"], queriedRoomIds.ToArray());
+            Assert.True(catalog.TryGetLiveStatus(playingRoom.Id));
+            Assert.True(catalog.TryGetLiveStatus(idleRoom.Id));
+        });
+
+    [Fact]
     public Task KnownLiveStatus_SurvivesReloadAndCanBeAppliedManually() =>
         ViewModelTestHarness.RunServicesAsync(nameof(KnownLiveStatus_SurvivesReloadAndCanBeAppliedManually), async context =>
         {
@@ -396,4 +447,24 @@ public sealed class RoomCatalogViewModelTests
             Assert.Equal("Alpha", catalog.ResolveRoomAlias("CS_ALIAS_1"));
             Assert.Null(await catalog.GetRoomOrLoadAsync(Guid.NewGuid()));
         });
+
+    private sealed class StubLiveProvider : LiveMonitor.Core.Interfaces.IPlatformProvider
+    {
+        private readonly Func<string, LiveMonitor.Core.Models.RoomStatus> _handler;
+
+        public StubLiveProvider(PlatformType platform, Func<string, LiveMonitor.Core.Models.RoomStatus> handler)
+        {
+            Platform = platform;
+            _handler = handler;
+        }
+
+        public PlatformType Platform { get; }
+
+        public bool CanHandle(string roomUrl) => false;
+
+        public string ExtractRoomId(string roomUrl) => roomUrl;
+
+        public Task<LiveMonitor.Core.Models.RoomStatus> GetRoomStatusAsync(string roomId, string? cookie = null, CancellationToken ct = default) =>
+            Task.FromResult(_handler(roomId));
+    }
 }

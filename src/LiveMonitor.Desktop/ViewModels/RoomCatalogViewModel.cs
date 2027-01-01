@@ -42,6 +42,12 @@ internal interface IRoomCatalogHost
 
     /// <summary>让弹幕订阅与工作区中的房间保持一致。</summary>
     void SyncDanmakuSubscriptions();
+
+    /// <summary>
+    /// 尝试从当前活跃的工作区播放/近期解析缓存或后台录制直接得知房间开播状态：
+    /// 返回非空值时主库轮询无需再打远端平台接口或拉起 yt-dlp。
+    /// </summary>
+    bool? TryGetActiveLiveStatus(Guid roomId) => null;
 }
 
 /// <summary>
@@ -397,21 +403,33 @@ public sealed class RoomCatalogViewModel : ObservableObject, IDisposable
             var rooms = Rooms.Select(item => item.Room).ToList();
             using var gate = new SemaphoreSlim(3);
 
-            // 有上限的并发：15 路房间若逐个等 10s 超时会拖到两分钟以上。
+            // 有上限的并发：15 路房间若逐个等 10s 超时会拖到两分钟以上；
+            // 清流与工作区已在播/近期已探测或后台在录的房间直接短路，不占用外部探测并发槽。
             var tasks = rooms.Select(async room =>
             {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                if (room.Platform == PlatformType.CustomStream)
+                {
+                    // 清流没有「开播」概念，按在线处理，避免长期显示为未知。
+                    _knownLiveStatus[room.Id] = true;
+                    return;
+                }
+
+                if (_host.TryGetActiveLiveStatus(room.Id) is { } activeLive)
+                {
+                    _knownLiveStatus[room.Id] = activeLive;
+                    return;
+                }
+
                 await gate.WaitAsync().ConfigureAwait(true);
                 try
                 {
                     if (_disposed)
                     {
-                        return;
-                    }
-
-                    if (room.Platform == PlatformType.CustomStream)
-                    {
-                        // 清流没有「开播」概念，按在线处理，避免长期显示为未知。
-                        _knownLiveStatus[room.Id] = true;
                         return;
                     }
 

@@ -23,12 +23,15 @@ public sealed class LiveWaveformDeltaExtractor : ILiveWaveformExtractor
     private const int TailLength = 400;
 
     private readonly string _ffmpegPath;
+    private readonly Recording.ProcessJobGuard? _jobGuard;
 
     /// <param name="ffmpegPath">ffmpeg 可执行文件路径。</param>
-    public LiveWaveformDeltaExtractor(string ffmpegPath)
+    /// <param name="jobGuard">可选进程托管对象。</param>
+    public LiveWaveformDeltaExtractor(string ffmpegPath, Recording.ProcessJobGuard? jobGuard = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ffmpegPath);
         _ffmpegPath = ffmpegPath;
+        _jobGuard = jobGuard;
     }
 
     /// <inheritdoc />
@@ -100,6 +103,8 @@ public sealed class LiveWaveformDeltaExtractor : ILiveWaveformExtractor
         {
             throw new InvalidOperationException("无法启动 ffmpeg 提取音频波形。");
         }
+
+        _jobGuard?.TryAssign(process);
 
         using var registration = ct.Register(
             static state =>

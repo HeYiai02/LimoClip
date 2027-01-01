@@ -31,12 +31,17 @@ public sealed class VideoProbeService
 
     private readonly string _ffmpegPath;
     private readonly TimeSpan _probeTimeout;
+    private readonly Recording.ProcessJobGuard? _jobGuard;
 
-    public VideoProbeService(string ffmpegPath, TimeSpan? probeTimeout = null)
+    public VideoProbeService(
+        string ffmpegPath,
+        TimeSpan? probeTimeout = null,
+        Recording.ProcessJobGuard? jobGuard = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ffmpegPath);
         _ffmpegPath = ffmpegPath;
         _probeTimeout = probeTimeout ?? TimeSpan.FromSeconds(30);
+        _jobGuard = jobGuard;
     }
 
     /// <summary>
@@ -75,6 +80,8 @@ public sealed class VideoProbeService
         {
             throw new InvalidOperationException("无法启动 ffmpeg 进程进行视频探测。");
         }
+
+        _jobGuard?.TryAssign(process);
 
         var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
         var stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);

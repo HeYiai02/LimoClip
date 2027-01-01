@@ -21,6 +21,23 @@ public sealed class ClipTimelineViewLogicTests
         Assert.Equal(expected, ClipTimelineViewLogic.IsMeaningfulZoomChange(current, next));
 
     [Fact]
+    public void CreateStaticCacheKey_DistinguishesWaveformViewportAndSizeChanges()
+    {
+        var wf1 = new LiveMonitor.Core.Models.WaveformData(HundredSeconds, [0.5f], [0.2f], 1);
+        var wf2 = new LiveMonitor.Core.Models.WaveformData(HundredSeconds, [0.6f], [0.2f], 1);
+
+        var baseline = ClipTimelineViewLogic.CreateStaticCacheKey(wf1, HundredSeconds, 1200, 156, 2.0, 15.0);
+        var sameAfterPlayheadTick = ClipTimelineViewLogic.CreateStaticCacheKey(wf1, HundredSeconds, 1200, 156, 2.0, 15.0);
+
+        Assert.Equal(baseline, sameAfterPlayheadTick);
+        Assert.NotEqual(baseline, ClipTimelineViewLogic.CreateStaticCacheKey(wf2, HundredSeconds, 1200, 156, 2.0, 15.0));
+        Assert.NotEqual(baseline, ClipTimelineViewLogic.CreateStaticCacheKey(wf1, TimeSpan.FromSeconds(105), 1200, 156, 2.0, 15.0));
+        Assert.NotEqual(baseline, ClipTimelineViewLogic.CreateStaticCacheKey(wf1, HundredSeconds, 1280, 156, 2.0, 15.0));
+        Assert.NotEqual(baseline, ClipTimelineViewLogic.CreateStaticCacheKey(wf1, HundredSeconds, 1200, 156, 2.5, 15.0));
+        Assert.NotEqual(baseline, ClipTimelineViewLogic.CreateStaticCacheKey(wf1, HundredSeconds, 1200, 156, 2.0, 18.0));
+    }
+
+    [Fact]
     public void ZoomAt_ClampsZoomToGeometryBounds()
     {
         var tooSmall = ClipTimelineViewLogic.ZoomAt(0.2, 0, 0.5, HundredSeconds);

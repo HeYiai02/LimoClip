@@ -26,7 +26,6 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
     private static readonly TimeSpan StartPlaybackTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan HealthInterval = TimeSpan.FromSeconds(1);
 
-    private static readonly ConditionalWeakTable<MpvContext, string> AudioMeterPaths = new();
     private static int _staleMeterFilesCleaned;
 
     private readonly object _contextGate = new();
@@ -37,7 +36,6 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
     private readonly PlayerLoadCycle _loads = new();
     private DispatcherTimer? _healthTimer;
     private Task? _disposeTask;
-    private string? _audioMeterPath;
     private bool _meterAttached;
     private double _audioMeterLevel;
     private int _disposed;
@@ -535,13 +533,10 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
         _meterAttached = false;
 
         MpvContext? context;
-        string? meterPath;
         lock (_contextGate)
         {
             context = _context;
             _context = null;
-            meterPath = _audioMeterPath;
-            _audioMeterPath = null;
             if (context is not null)
             {
                 context.StartFile -= OnStartFile;
@@ -566,7 +561,6 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
 
             if (context is null)
             {
-                AudioMeterLogic.TryDeleteMeterFile(meterPath);
                 disposeCompletion.TrySetResult();
                 return;
             }
@@ -592,8 +586,6 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
                 }
                 finally
                 {
-                    // 等 libmpv 彻底释放关闭 ametadata 文件句柄后再删，避免 Windows 下句柄占用导致临时文件永久泄漏。
-                    AudioMeterLogic.TryDeleteMeterFile(meterPath);
                     disposeCompletion.TrySetResult();
                 }
             });
@@ -624,115 +616,6 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
         }
     }
 
-    /// <summary>
-    /// 方案差量切换时把底层 MpvContext 从旧播放器摘出，控制权交给新播放器；
-    /// 不销毁 context，因此流不会断。
-    /// </summary>
-    public MpvContext? TakeContext()
-    {
-        lock (_contextGate)
-        {
-            var context = _context;
-            if (context is null)
-            {
-                return null;
-            }
-
-            context.StartFile -= OnStartFile;
-            context.FileLoaded -= OnFileLoaded;
-            context.EndFile -= OnEndFile;
-            _context = null;
-            _healthTimer?.Stop();
-            _audioMeterTimer.Stop();
-            StopSeekPolling();
-            _meterAttached = false;
-            // 文件交给接管方继续用，旧播放器 Dispose 时不要把文件删掉。
-            _audioMeterPath = null;
-            _loads.CancelPending();
-            Video.MpvContext = null;
-            return context;
-        }
-    }
-
-    /// <summary>
-    /// <see cref="IWorkspacePlayer"/> 的会话迁移入口：接管另一个播放器摘出的 MpvContext。
-    /// 只有来源同为 <see cref="MpvPlayerView"/> 且确实持有 context 时才成功，
-    /// 具体类型校验收敛在实现内部，WorkspacePlayerManager 不再接触具体播放器类型。
-    /// </summary>
-    public bool TryAdoptSessionFrom(IWorkspacePlayer source, string? detail = null)
-    {
-        ArgumentNullException.ThrowIfNull(source);
-        if (source is not MpvPlayerView oldPlayer)
-        {
-            return false;
-        }
-
-        lock (_contextGate)
-        {
-            if (_context is not null)
-            {
-                return false;
-            }
-        }
-
-        var context = oldPlayer.TakeContext();
-        if (context is null)
-        {
-            return false;
-        }
-
-        AdoptContext(context, oldPlayer.CurrentQuality, oldPlayer.State, detail);
-        return true;
-    }
-
-    /// <summary>接管另一个播放器摘出的 MpvContext，保持画面不中断。</summary>
-    public void AdoptContext(MpvContext context, StreamQuality? quality, PlayerState state, string? detail)
-    {
-        ArgumentNullException.ThrowIfNull(context);
-
-        lock (_contextGate)
-        {
-            if (_context is not null)
-            {
-                throw new InvalidOperationException("播放器已经持有 MpvContext。");
-            }
-
-            _context = context;
-            _quality = quality;
-            _compactApplied = false;
-            if (AudioMeterPaths.TryGetValue(context, out var meterPath))
-            {
-                _audioMeterPath = meterPath;
-                _audioMeterTimer.Start();
-            }
-            // 摘挂 render context 时 mpv 可能给旧 vo 发一个 -15 的 EndFile；
-            // 新宿主刚接管时先忽略这类瞬时错误，避免把仍在播放的流标成失败。
-            _suppressEndUntil = DateTimeOffset.UtcNow.AddSeconds(3);
-            context.StartFile += OnStartFile;
-            context.FileLoaded += OnFileLoaded;
-            context.EndFile += OnEndFile;
-
-            context.SetOptionString("aid", _audioEnabled ? "auto" : "no");
-            context.SetOptionString("mute", _muted ? "yes" : "no");
-            context.SetOptionString("volume", _volume.ToString(CultureInfo.InvariantCulture));
-            Video.MpvContext = context;
-            ApplyVideoFilter();
-            ApplyAudioMeterState();
-
-            if (quality is not null)
-            {
-                _qualityDisplayName = quality.DisplayName;
-                QualityLabel = PlayerQualityText.Format(_qualityDisplayName, 0);
-            }
-
-            SetState(state, detail);
-            if (state == PlayerState.Playing)
-            {
-                StartHealthTimer();
-            }
-        }
-    }
-
     private MpvContext EnsureContext()
     {
         lock (_contextGate)
@@ -746,11 +629,8 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
                     Video.MpvContext = _context;
                 }
 
-                if (_audioMeterPath is not null)
-                {
-                    _audioMeterTimer.Start();
-                    ApplyAudioMeterState();
-                }
+                _audioMeterTimer.Start();
+                ApplyAudioMeterState();
 
                 return _context;
             }
@@ -779,18 +659,17 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
             context.SetOptionString("input-default-bindings", "no");
             context.SetOptionString("keep-open", "no");
 
-            _audioMeterPath ??= CreateAudioMeterPath();
-            if (_audioMeterPath is not null)
+            if (Interlocked.Exchange(ref _staleMeterFilesCleaned, 1) == 0)
             {
-                AudioMeterPaths.AddOrUpdate(context, _audioMeterPath);
-                _audioMeterTimer.Start();
-                // 静音只关输出，不关解码；电平条必须继续反映音频包络，
-                // 否则“静音仍有波动”的既有交互会被破坏。
-                if (_audioEnabled)
-                {
-                    context.SetOptionString("af", AudioMeterLogic.BuildMeterFilter(_audioMeterPath));
-                    _meterAttached = true;
-                }
+                _ = Task.Run(CleanupLegacyAudioMeterFiles);
+            }
+
+            _audioMeterTimer.Start();
+            // 静音只关输出，不关解码；通过 @meter 滤镜内存属性采样电平，零磁盘落盘。
+            if (_audioEnabled)
+            {
+                context.SetOptionString("af", AudioMeterLogic.InMemoryMeterFilter);
+                _meterAttached = true;
             }
 
             var caFile = ResolveCaFile();
@@ -822,34 +701,18 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
         }
     }
 
-    private static string? CreateAudioMeterPath()
+    private static void CleanupLegacyAudioMeterFiles()
     {
         try
         {
             var root = PlayerPathResolver.ResolveAudioMeterRoot(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 AppContext.BaseDirectory);
-
-            try
-            {
-                Directory.CreateDirectory(root);
-            }
-            catch
-            {
-                root = Path.Combine(AppContext.BaseDirectory, "audio-meter");
-                Directory.CreateDirectory(root);
-            }
-
-            if (Interlocked.Exchange(ref _staleMeterFilesCleaned, 1) == 0)
-            {
-                AudioMeterLogic.CleanupStaleMeterFiles(root, DateTimeOffset.UtcNow);
-            }
-
-            return Path.Combine(root, $"meter-{Guid.NewGuid():N}.txt");
+            AudioMeterLogic.CleanupStaleMeterFiles(root, DateTimeOffset.UtcNow);
         }
         catch
         {
-            return null;
+            // 旧版本遗留文件清理失败不影响运行。
         }
     }
 
@@ -859,11 +722,6 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
     /// </summary>
     private void ApplyAudioMeterState()
     {
-        if (_audioMeterPath is null)
-        {
-            return;
-        }
-
         if (!_audioEnabled)
         {
             DetachAudioMeter();
@@ -876,7 +734,7 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
 
     private void AttachAudioMeter()
     {
-        if (_audioMeterPath is null || _meterAttached)
+        if (_meterAttached)
         {
             return;
         }
@@ -890,7 +748,7 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
 
         try
         {
-            context.Command("af", "set", AudioMeterLogic.BuildMeterFilter(_audioMeterPath));
+            context.Command("af", "set", AudioMeterLogic.InMemoryMeterFilter);
             _meterAttached = true;
             _audioMeterTimer.Start();
         }
@@ -918,8 +776,8 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
 
     private void UpdateAudioMeter()
     {
-        var meterPath = _audioMeterPath;
-        if (!AudioMeterLogic.ShouldReadMeter(_meterAttached, meterPath, _state, _paused))
+        var context = _context;
+        if (context is null || !AudioMeterLogic.ShouldSampleMeter(_meterAttached, _state, _paused))
         {
             _audioMeterLevel = 0;
             AudioMeter.Level = 0;
@@ -929,24 +787,15 @@ public partial class MpvPlayerView : Avalonia.Controls.UserControl, IWorkspacePl
         var target = 0d;
         try
         {
-            using var stream = new FileStream(
-                meterPath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
-            if (stream.Length > 0)
+            var raw = context.GetPropertyString(AudioMeterLogic.RmsMetadataPropertyPath);
+            if (string.IsNullOrEmpty(raw))
             {
-                // 只读文件尾，避免长时间运行时把整个日志读进内存。
-                if (stream.Length > AudioMeterLogic.MaxTailBytes)
-                {
-                    stream.Seek(-AudioMeterLogic.MaxTailBytes, SeekOrigin.End);
-                }
+                raw = context.GetPropertyString(AudioMeterLogic.MeterMetadataPropertyPath);
+            }
 
-                using var reader = new StreamReader(stream);
-                if (AudioMeterLogic.FindLastRmsDecibels(reader.ReadToEnd()) is { } decibels)
-                {
-                    target = AudioMeterLogic.MapDecibelsToLevel(decibels);
-                }
+            if (AudioMeterLogic.ParseRmsDecibels(raw) is { } decibels)
+            {
+                target = AudioMeterLogic.MapDecibelsToLevel(decibels);
             }
         }
         catch

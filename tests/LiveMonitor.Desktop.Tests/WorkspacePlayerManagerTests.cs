@@ -112,74 +112,146 @@ public sealed class WorkspacePlayerManagerTests
     }
 
     [Fact]
-    public async Task TransferPlayer_MovesSessionToNewHandleAndDisposesOldOne()
+    public async Task StartAsync_SecondPaneForSameRoomWithinCacheTtl_ReusesCachedStatusUntilExpired()
     {
-        await ViewModelTestHarness.RunServicesAsync(TestClassName, context =>
+        await ViewModelTestHarness.RunServicesAsync(TestClassName, async context =>
         {
+            var now = new DateTimeOffset(2026, 12, 4, 9, 0, 0, TimeSpan.Zero);
+            var provider = new CountingStreamProvider(PlatformType.Bilibili, attempt =>
+                new RoomStatus("1001", PlatformType.Bilibili, $"标题{attempt}", "主播", true,
+                    [new StreamQuality("720p", "高清", 720, 30, $"https://cdn.example/live-{attempt}.flv", new Dictionary<string, string>())]));
+            context.Services.Platforms.ReplaceProvider(provider);
+
+            var room = new LiveMonitor.Core.Entities.LiveRoom
+            {
+                Id = Guid.NewGuid(),
+                DisplayNumber = 1,
+                Platform = PlatformType.Bilibili,
+                RoomId = "1001",
+                RawUrl = "https://live.bilibili.com/1001",
+                Alias = "测试B站",
+                CreatedAt = DateTime.UtcNow
+            };
+            await context.Services.Rooms.AddAsync(room);
+
             var factory = new FakePlayerFactory();
-            var manager = new WorkspacePlayerManager(context.Services, factory.Create);
-            var oldTile = CreateTile("pane-1");
-            var newTile = CreateTile("pane-2");
-            oldTile.DetailText = "旧窗格详情";
-            var oldPlayer = Assert.IsType<FakeWorkspacePlayer>(manager.EnsurePlayer(oldTile));
-            var session = new object();
-            oldPlayer.SetSession(session);
+            using var manager = new WorkspacePlayerManager(context.Services, factory.Create, clock: () => now);
 
-            var transferred = manager.TransferPlayer(oldTile, newTile);
+            var pane1 = new RoomTileViewModel("pane-1", room);
+            await manager.StartAsync(pane1);
+            Assert.Equal(1, provider.QueryCount);
+            Assert.True(manager.TryGetKnownLiveStatus(room.Id));
 
-            Assert.True(transferred);
-            var newPlayer = Assert.IsType<FakeWorkspacePlayer>(newTile.PlayerView);
-            Assert.NotSame(oldPlayer, newPlayer);
-            Assert.Same(session, newPlayer.Session);
-            Assert.Null(oldPlayer.Session);
-            Assert.Equal(1, oldPlayer.DisposeCount);
-            Assert.Null(oldTile.PlayerView);
-            Assert.Equal(2, factory.CreatedCount);
-            Assert.Equal(oldTile.DetailText, newPlayer.LastAdoptDetail);
+            // 模拟切换自由画布/主副屏重建：旧窗格销毁后 5 秒内新窗格起播同一房间，应直接命中缓存不重打平台接口。
+            manager.RemovePlayer(pane1);
+            now = now.AddSeconds(5);
+            var pane2 = new RoomTileViewModel("pane-2", room);
+            await manager.StartAsync(pane2);
+            Assert.Equal(1, provider.QueryCount);
+            Assert.Equal("https://cdn.example/live-1.flv", pane2.PlayerView?.CurrentQuality?.StreamUrl);
 
-            manager.Dispose();
-            Assert.Equal(1, newPlayer.DisposeCount);
-            return Task.CompletedTask;
+            // 超过 TTL 后再次重建起播，应重新向平台解析最新地址。
+            manager.RemovePlayer(pane2);
+            now = now.Add(WorkspacePlayerManager.RoomStatusCacheTtl).AddSeconds(1);
+            var pane3 = new RoomTileViewModel("pane-3", room);
+            await manager.StartAsync(pane3);
+            Assert.Equal(2, provider.QueryCount);
+            Assert.Equal("https://cdn.example/live-2.flv", pane3.PlayerView?.CurrentQuality?.StreamUrl);
         });
     }
 
     [Fact]
-    public async Task TransferPlayer_WithoutSourcePlayer_ReturnsFalse()
+    public async Task StartAsync_WhenCachedStreamPlayFails_InvalidatesCacheAndRetriesFreshProviderUrl()
     {
-        await ViewModelTestHarness.RunServicesAsync(TestClassName, context =>
+        await ViewModelTestHarness.RunServicesAsync(TestClassName, async context =>
         {
-            var factory = new FakePlayerFactory();
-            using var manager = new WorkspacePlayerManager(context.Services, factory.Create);
+            var now = new DateTimeOffset(2026, 12, 4, 9, 0, 0, TimeSpan.Zero);
+            var provider = new CountingStreamProvider(PlatformType.Bilibili, attempt =>
+                new RoomStatus("1002", PlatformType.Bilibili, "标题", "主播", true,
+                    [new StreamQuality("720p", "高清", 720, 30, $"https://cdn.example/token-{attempt}.flv", new Dictionary<string, string>())]));
+            context.Services.Platforms.ReplaceProvider(provider);
 
-            var transferred = manager.TransferPlayer(CreateTile("pane-1"), CreateTile("pane-2"));
+            var room = new LiveMonitor.Core.Entities.LiveRoom
+            {
+                Id = Guid.NewGuid(),
+                DisplayNumber = 2,
+                Platform = PlatformType.Bilibili,
+                RoomId = "1002",
+                RawUrl = "https://live.bilibili.com/1002",
+                Alias = "防过期回退测试",
+                CreatedAt = DateTime.UtcNow
+            };
+            await context.Services.Rooms.AddAsync(room);
 
-            Assert.False(transferred);
-            Assert.Equal(0, factory.CreatedCount);
-            return Task.CompletedTask;
+            var pane2Players = new List<FakeWorkspacePlayer>();
+            var rejectFirstTokenOnNextPlayer = false;
+            using var manager = new WorkspacePlayerManager(
+                context.Services,
+                () =>
+                {
+                    var p = new FakeWorkspacePlayer
+                    {
+                        FailStreamUrlPredicate = url => rejectFirstTokenOnNextPlayer && url.Contains("token-1", StringComparison.Ordinal)
+                    };
+                    if (rejectFirstTokenOnNextPlayer)
+                    {
+                        pane2Players.Add(p);
+                    }
+
+                    return p;
+                },
+                clock: () => now);
+
+            var pane1 = new RoomTileViewModel("pane-1", room);
+            await manager.StartAsync(pane1);
+            Assert.Equal(1, provider.QueryCount);
+
+            manager.RemovePlayer(pane1);
+            rejectFirstTokenOnNextPlayer = true;
+            var pane2 = new RoomTileViewModel("pane-2", room);
+            await manager.StartAsync(pane2);
+
+            Assert.Equal(2, provider.QueryCount);
+            Assert.Equal(PlayerState.Playing, pane2.PlayerView?.State);
+            Assert.Equal("https://cdn.example/token-2.flv", pane2.PlayerView?.CurrentQuality?.StreamUrl);
+            Assert.Equal(
+                ["https://cdn.example/token-1.flv", "https://cdn.example/token-2.flv"],
+                Assert.Single(pane2Players).AttemptedUrls);
         });
     }
 
     [Fact]
-    public async Task TransferPlayer_WithoutSession_DiscardsNewHandleAndKeepsOldOne()
+    public async Task RefreshTileAsync_InvalidatesCachedStatusAndForcesProviderRequery()
     {
-        await ViewModelTestHarness.RunServicesAsync(TestClassName, context =>
+        await ViewModelTestHarness.RunServicesAsync(TestClassName, async context =>
         {
+            var now = new DateTimeOffset(2026, 12, 4, 9, 0, 0, TimeSpan.Zero);
+            var provider = new CountingStreamProvider(PlatformType.Bilibili, attempt =>
+                new RoomStatus("1003", PlatformType.Bilibili, "标题", "主播", true,
+                    [new StreamQuality("720p", "高清", 720, 30, $"https://cdn.example/refresh-{attempt}.flv", new Dictionary<string, string>())]));
+            context.Services.Platforms.ReplaceProvider(provider);
+
+            var room = new LiveMonitor.Core.Entities.LiveRoom
+            {
+                Id = Guid.NewGuid(),
+                DisplayNumber = 3,
+                Platform = PlatformType.Bilibili,
+                RoomId = "1003",
+                RawUrl = "https://live.bilibili.com/1003",
+                Alias = "手动刷新失效缓存",
+                CreatedAt = DateTime.UtcNow
+            };
+            await context.Services.Rooms.AddAsync(room);
+
             var factory = new FakePlayerFactory();
-            var manager = new WorkspacePlayerManager(context.Services, factory.Create);
-            var oldTile = CreateTile("pane-1");
-            var newTile = CreateTile("pane-2");
-            var oldPlayer = Assert.IsType<FakeWorkspacePlayer>(manager.EnsurePlayer(oldTile));
+            using var manager = new WorkspacePlayerManager(context.Services, factory.Create, clock: () => now);
+            var tile = new RoomTileViewModel("pane-1", room);
+            await manager.StartAsync(tile);
+            Assert.Equal(1, provider.QueryCount);
 
-            var transferred = manager.TransferPlayer(oldTile, newTile);
-
-            Assert.False(transferred);
-            Assert.Same(oldPlayer, oldTile.PlayerView);
-            Assert.Equal(0, oldPlayer.DisposeCount);
-            Assert.Null(newTile.PlayerView);
-            // 迁移失败时新建的句柄必须立即释放，不能泄漏。
-            Assert.Equal(2, factory.CreatedCount);
-            Assert.Equal(1, factory.Created[1].DisposeCount);
-            return Task.CompletedTask;
+            await manager.RefreshTileAsync(tile);
+            Assert.Equal(2, provider.QueryCount);
+            Assert.Equal("https://cdn.example/refresh-2.flv", tile.PlayerView?.CurrentQuality?.StreamUrl);
         });
     }
 
@@ -249,7 +321,6 @@ public sealed class WorkspacePlayerManagerTests
             manager.Dispose();
 
             Assert.Throws<ObjectDisposedException>(() => manager.EnsurePlayer(CreateTile("pane-2")));
-            Assert.Throws<ObjectDisposedException>(() => manager.TransferPlayer(CreateTile("pane-3"), CreateTile("pane-4")));
             Assert.Throws<ObjectDisposedException>(() => manager.RemovePlayer(tile));
 
             Assert.Equal(1, factory.CreatedCount);
@@ -420,8 +491,19 @@ public sealed class WorkspacePlayerManagerTests
 
         public void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
 
+        public List<string> AttemptedUrls { get; } = new();
+
+        public Func<string, bool>? FailStreamUrlPredicate { get; set; }
+
         public Task PlayAsync(StreamQuality quality, CancellationToken ct = default)
         {
+            AttemptedUrls.Add(quality.StreamUrl);
+            if (FailStreamUrlPredicate?.Invoke(quality.StreamUrl) == true)
+            {
+                State = PlayerState.Failed;
+                throw new InvalidOperationException("HTTP 403 Forbidden");
+            }
+
             CurrentQuality = quality;
             State = PlayerState.Playing;
             StateChanged?.Invoke(this, EventArgs.Empty);
@@ -480,20 +562,32 @@ public sealed class WorkspacePlayerManagerTests
 
         public void ShowFailed(string? detail = null) => State = PlayerState.Failed;
 
-        public bool TryAdoptSessionFrom(IWorkspacePlayer source, string? detail = null)
-        {
-            // 模拟 MpvPlayerView 的实现内类型收窄：来源不兼容/无会话时失败且双方状态不变。
-            if (source is not FakeWorkspacePlayer oldPlayer || oldPlayer.Session is not { } session)
-            {
-                return false;
-            }
+        public void Dispose() => Interlocked.Increment(ref _disposeCount);
+    }
 
-            oldPlayer.Session = null;
-            Session = session;
-            LastAdoptDetail = detail;
-            return true;
+    private sealed class CountingStreamProvider : LiveMonitor.Core.Interfaces.IPlatformProvider
+    {
+        private readonly Func<int, RoomStatus> _factory;
+        private int _queryCount;
+
+        public CountingStreamProvider(PlatformType platform, Func<int, RoomStatus> factory)
+        {
+            Platform = platform;
+            _factory = factory;
         }
 
-        public void Dispose() => Interlocked.Increment(ref _disposeCount);
+        public PlatformType Platform { get; }
+
+        public int QueryCount => Volatile.Read(ref _queryCount);
+
+        public bool CanHandle(string roomUrl) => false;
+
+        public string ExtractRoomId(string roomUrl) => roomUrl;
+
+        public Task<RoomStatus> GetRoomStatusAsync(string roomId, string? cookie = null, CancellationToken ct = default)
+        {
+            var attempt = Interlocked.Increment(ref _queryCount);
+            return Task.FromResult(_factory(attempt));
+        }
     }
 }

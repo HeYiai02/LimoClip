@@ -24,16 +24,26 @@ public sealed class WaveformService : IWaveformService
 
     private readonly string _ffmpegPath;
     private readonly string _cacheDirectory;
+    private readonly Recording.ProcessJobGuard? _jobGuard;
+    private readonly int _maxCacheFiles;
 
     /// <param name="ffmpegPath">ffmpeg 可执行文件路径。</param>
     /// <param name="cacheDirectory">波形缓存目录；为 null 时用默认目录。</param>
-    public WaveformService(string ffmpegPath, string? cacheDirectory = null)
+    /// <param name="jobGuard">可选进程托管对象；窗口关闭/崩溃时级联回收子进程。</param>
+    /// <param name="maxCacheFiles">缓存目录最多保留的文件数。</param>
+    public WaveformService(
+        string ffmpegPath,
+        string? cacheDirectory = null,
+        Recording.ProcessJobGuard? jobGuard = null,
+        int maxCacheFiles = DefaultMaxCacheFiles)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ffmpegPath);
         _ffmpegPath = ffmpegPath;
         _cacheDirectory = string.IsNullOrWhiteSpace(cacheDirectory)
             ? ResolveDefaultCacheDirectory()
             : Path.GetFullPath(cacheDirectory);
+        _jobGuard = jobGuard;
+        _maxCacheFiles = Math.Max(1, maxCacheFiles);
     }
 
     /// <summary>当前使用的波形缓存目录。</summary>
@@ -42,11 +52,24 @@ public sealed class WaveformService : IWaveformService
     /// <summary>默认缓存目录：<c>%LocalAppData%/LiveMonitor/cache/waveforms</c>，不可写时回退程序目录。</summary>
     public static string DefaultCacheDirectory => ResolveDefaultCacheDirectory();
 
+    /// <summary>默认缓存目录最多保留的波形缓存文件数。</summary>
+    public const int DefaultMaxCacheFiles = 200;
+
+    /// <inheritdoc />
+    public Task<WaveformData> GetWaveformAsync(
+        string videoPath,
+        TimeSpan duration,
+        string? companionDanmakuPath = null,
+        int bucketCount = 2000,
+        CancellationToken ct = default)
+        => GetWaveformAsync(videoPath, duration, companionDanmakuPath, preloadedMappedDanmaku: null, bucketCount, ct);
+
     /// <inheritdoc />
     public async Task<WaveformData> GetWaveformAsync(
         string videoPath,
         TimeSpan duration,
-        string? companionDanmakuPath = null,
+        string? companionDanmakuPath,
+        IReadOnlyList<RecordedDanmakuItem>? preloadedMappedDanmaku,
         int bucketCount = 2000,
         CancellationToken ct = default)
     {
@@ -63,7 +86,7 @@ public sealed class WaveformService : IWaveformService
 
         bucketCount = Math.Clamp(bucketCount, MinBucketCount, MaxBucketCount);
 
-        var cachePath = BuildCachePath(videoPath, bucketCount);
+        var cachePath = BuildCachePath(videoPath, companionDanmakuPath, bucketCount);
         if (TryReadCache(cachePath, bucketCount, out var cached))
         {
             return cached;
@@ -76,10 +99,10 @@ public sealed class WaveformService : IWaveformService
 
         var peaks = await ExtractAudioPeaksAsync(videoPath, duration, bucketCount, ct).ConfigureAwait(false);
         var (density, maxPerBucket) = await BuildDanmakuDensityAsync(
-            videoPath, companionDanmakuPath, duration, bucketCount, ct).ConfigureAwait(false);
+            videoPath, companionDanmakuPath, preloadedMappedDanmaku, duration, bucketCount, ct).ConfigureAwait(false);
 
         var result = new WaveformData(duration, peaks, density, maxPerBucket);
-        await TryWriteCacheAsync(cachePath, result).ConfigureAwait(false);
+        await TryWriteCacheAsync(cachePath, result, _maxCacheFiles).ConfigureAwait(false);
         return result;
     }
 
@@ -129,6 +152,8 @@ public sealed class WaveformService : IWaveformService
         {
             throw new InvalidOperationException("无法启动 ffmpeg 提取音频波形。");
         }
+
+        _jobGuard?.TryAssign(process);
 
         using var registration = ct.Register(
             static state =>
@@ -249,29 +274,41 @@ public sealed class WaveformService : IWaveformService
         }
     }
 
-    /// <summary>按 offsetMs 把弹幕聚合成密度桶并归一化（存在分片映射表时同步换算偏移并过滤跳段空档）；无 jsonl 或读失败时全 0。</summary>
+    /// <summary>
+    /// 按 offsetMs 把弹幕聚合成密度桶并归一化：当上游已提供完成偏移映射的 <paramref name="preloadedMappedDanmaku"/> 时直接内存聚合，
+    /// 避免二次读盘与反序列化；否则读取 <paramref name="jsonlPath"/> 并按分片映射表换算。
+    /// </summary>
     private static async Task<(float[] Density, int MaxPerBucket)> BuildDanmakuDensityAsync(
         string videoPath,
         string? jsonlPath,
+        IReadOnlyList<RecordedDanmakuItem>? preloadedMappedDanmaku,
         TimeSpan duration,
         int bucketCount,
         CancellationToken ct)
     {
         var density = new float[bucketCount];
-        if (string.IsNullOrWhiteSpace(jsonlPath) || !File.Exists(jsonlPath))
-        {
-            return (density, 0);
-        }
-
         IReadOnlyList<RecordedDanmakuItem> items;
-        try
+        var alreadyMapped = preloadedMappedDanmaku is not null;
+        if (alreadyMapped)
         {
-            items = await DanmakuJsonlReader.ReadAllAsync(jsonlPath, ct).ConfigureAwait(false);
+            items = preloadedMappedDanmaku!;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        else
         {
-            Debug.WriteLine($"读取伴随弹幕失败，密度曲线降级为全 0：{ex.Message}");
-            return (density, 0);
+            if (string.IsNullOrWhiteSpace(jsonlPath) || !File.Exists(jsonlPath))
+            {
+                return (density, 0);
+            }
+
+            try
+            {
+                items = await DanmakuJsonlReader.ReadAllAsync(jsonlPath, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Debug.WriteLine($"读取伴随弹幕失败，密度曲线降级为全 0：{ex.Message}");
+                return (density, 0);
+            }
         }
 
         if (items.Count == 0)
@@ -285,7 +322,7 @@ public sealed class WaveformService : IWaveformService
             return (density, 0);
         }
 
-        var offsetMap = Recording.SegmentOffsetMapFile.TryLoad(videoPath);
+        var offsetMap = alreadyMapped ? null : Recording.SegmentOffsetMapFile.TryLoad(videoPath);
         var counts = new int[bucketCount];
         var max = 0;
         foreach (var item in items)
@@ -333,7 +370,7 @@ public sealed class WaveformService : IWaveformService
         return (density, max);
     }
 
-    private string BuildCachePath(string videoPath, int bucketCount)
+    private string BuildCachePath(string videoPath, string? companionDanmakuPath, int bucketCount)
     {
         var fullPath = Path.GetFullPath(videoPath);
         var info = new FileInfo(fullPath);
@@ -347,9 +384,18 @@ public sealed class WaveformService : IWaveformService
                 $"|{sidecarInfo.Length}|{sidecarInfo.LastWriteTimeUtc.Ticks}");
         }
 
+        var danmakuStamp = string.Empty;
+        if (!string.IsNullOrWhiteSpace(companionDanmakuPath) && File.Exists(companionDanmakuPath))
+        {
+            var dmInfo = new FileInfo(Path.GetFullPath(companionDanmakuPath));
+            danmakuStamp = string.Create(
+                CultureInfo.InvariantCulture,
+                $"|dm:{dmInfo.Length}:{dmInfo.LastWriteTimeUtc.Ticks}");
+        }
+
         var material = string.Create(
             CultureInfo.InvariantCulture,
-            $"{fullPath}|{info.Length}|{info.LastWriteTimeUtc.Ticks}|{bucketCount}{sidecarStamp}");
+            $"{fullPath}|{info.Length}|{info.LastWriteTimeUtc.Ticks}|{bucketCount}{sidecarStamp}{danmakuStamp}");
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(material))).ToLowerInvariant();
         return Path.Combine(_cacheDirectory, hash + ".wf.json");
     }
@@ -383,7 +429,7 @@ public sealed class WaveformService : IWaveformService
         }
     }
 
-    private static async Task TryWriteCacheAsync(string cachePath, WaveformData data)
+    private static async Task TryWriteCacheAsync(string cachePath, WaveformData data, int maxCacheFiles)
     {
         try
         {
@@ -397,11 +443,48 @@ public sealed class WaveformService : IWaveformService
             var tempPath = cachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             await File.WriteAllBytesAsync(tempPath, bytes).ConfigureAwait(false);
             File.Move(tempPath, cachePath, overwrite: true);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                PruneCacheFiles(directory, "*.wf.json", maxCacheFiles);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
             // 缓存只是加速手段，写失败不影响本次结果。
             Debug.WriteLine($"波形缓存写入失败：{ex.Message}");
+        }
+    }
+
+    internal static void PruneCacheFiles(string directory, string searchPattern, int maxFiles)
+    {
+        if (maxFiles <= 0 || string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+        {
+            return;
+        }
+
+        try
+        {
+            var files = new DirectoryInfo(directory).GetFiles(searchPattern);
+            if (files.Length <= maxFiles)
+            {
+                return;
+            }
+
+            Array.Sort(files, static (a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
+            var toDelete = files.Length - maxFiles;
+            for (var i = 0; i < toDelete; i++)
+            {
+                try
+                {
+                    files[i].Delete();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
         }
     }
 

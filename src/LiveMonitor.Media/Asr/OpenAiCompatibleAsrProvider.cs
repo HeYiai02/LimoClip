@@ -374,6 +374,7 @@ public sealed class OpenAiCompatibleAsrProvider : IAsrProvider, IDisposable
             Directory.CreateDirectory(_cacheDirectory);
             string json = JsonSerializer.Serialize(result);
             await File.WriteAllTextAsync(cachePath, json, ct).ConfigureAwait(false);
+            Editing.WaveformService.PruneCacheFiles(_cacheDirectory, "*.asr.json", 200);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

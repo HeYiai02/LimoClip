@@ -125,10 +125,19 @@ public sealed class ClipTimelineControl : Control
     private double _zoom = ClipTimelineGeometry.MinZoom;
     private double _viewStartSeconds;
 
+    private sealed record CachedStaticLayers(
+        ClipTimelineViewLogic.StaticLayerCacheKey Key,
+        List<(double X, FormattedText Text, double LabelX)> RulerTicks,
+        StreamGeometry? WaveGeometry,
+        double WaveMaxPeak,
+        StreamGeometry? DensityFill,
+        StreamGeometry? DensityOutline);
+
     private DragMode _dragMode;
     private double _panStartX;
     private double _viewStartAtPanStart;
     private double? _hoverX;
+    private CachedStaticLayers? _cachedStaticLayers;
 
     private enum DragMode
     {
@@ -624,9 +633,10 @@ public sealed class ClipTimelineControl : Control
 
         using (context.PushClip(new Rect(layout.Plot.Left, layout.Plot.Top, layout.Plot.Width, rowsBottom - layout.Plot.Top)))
         {
-            DrawRuler(context, layout);
-            DrawWaveform(context, layout);
-            DrawDensity(context, layout);
+            var staticLayers = EnsureStaticLayers(layout);
+            DrawRuler(context, layout, staticLayers);
+            DrawWaveform(context, layout, staticLayers);
+            DrawDensity(context, staticLayers);
             DrawHighlights(context, layout);
             DrawSelection(context, layout);
             DrawLiveEdgeMask(context, layout);
@@ -637,14 +647,27 @@ public sealed class ClipTimelineControl : Control
         DrawZoomBadge(context, layout, playheadBubble);
     }
 
-    private void DrawRuler(DrawingContext context, TimelineLayout layout)
+    private CachedStaticLayers EnsureStaticLayers(TimelineLayout layout)
     {
+        var key = ClipTimelineViewLogic.CreateStaticCacheKey(
+            _waveform,
+            _duration,
+            Bounds.Width,
+            Bounds.Height,
+            _zoom,
+            _viewStartSeconds);
+        if (_cachedStaticLayers is { } cached && cached.Key == key)
+        {
+            return cached;
+        }
+
+        // 1. 刻度线与文字标签
+        var rulerTicks = new List<(double X, FormattedText Text, double LabelX)>();
         var visible = VisibleDuration.TotalSeconds;
         var step = ChooseRulerStep(visible, layout.Plot.Width);
         var start = Math.Floor(_viewStartSeconds / step) * step;
         var end = _viewStartSeconds + visible;
         var withHours = _duration.TotalHours >= 1;
-
         for (var t = start; t <= end + 0.0001; t += step)
         {
             if (t < 0 || t > _duration.TotalSeconds + 0.0001)
@@ -658,16 +681,120 @@ public sealed class ClipTimelineControl : Control
                 continue;
             }
 
-            context.DrawLine(GridPen, new Point(x, layout.Ruler.Bottom), new Point(x, layout.Highlight.Bottom));
-
             var label = FormatRulerTime(t, withHours);
             var text = CreateText(label, 10, MutedTextBrush);
             var labelX = Math.Min(x + 3, layout.Plot.Right - text.Width - 2);
+            rulerTicks.Add((x, text, labelX));
+        }
+
+        // 2. 音频波形柱几何体（选区聚光灯靠裁剪区间三遍绘制，几何体与选区位置无关）
+        StreamGeometry? waveGeometry = null;
+        var maxPeak = 0.0;
+        var peaks = _waveform?.AudioPeaks;
+        if (peaks is { Length: > 0 })
+        {
+            var bucketSec = _duration.TotalSeconds / peaks.Length;
+            if (bucketSec > 0)
+            {
+                var centerY = layout.Wave.Top + layout.Wave.Height / 2;
+                var halfHeight = Math.Max(2, layout.Wave.Height / 2 - 3);
+                var stepPx = visible / Math.Max(1, layout.Wave.Width);
+                var barCount = Math.Max(1, (int)Math.Ceiling(layout.Wave.Width / BarStepPx));
+                var heights = new double[barCount];
+                for (var i = 0; i < barCount; i++)
+                {
+                    var sec = _viewStartSeconds + (i + 0.5) * BarStepPx * stepPx;
+                    var peak = Math.Clamp(SampleEnvelope(peaks, sec, bucketSec), 0f, 1f);
+                    if (peak > maxPeak)
+                    {
+                        maxPeak = peak;
+                    }
+
+                    heights[i] = Math.Max(1.0, Math.Sqrt(peak) * halfHeight);
+                }
+
+                if (maxPeak > 0.001)
+                {
+                    waveGeometry = BuildWaveBars(layout, centerY, heights);
+                }
+            }
+        }
+
+        // 3. 弹幕密度填充与顶部轮廓几何体
+        StreamGeometry? densityFill = null;
+        StreamGeometry? densityOutline = null;
+        var density = _waveform?.DanmakuDensity;
+        var count = density?.Length ?? 0;
+        if (peaks is { Length: > 0 } && count != peaks.Length)
+        {
+            count = Math.Min(count, peaks.Length);
+        }
+
+        if (density is not null && count > 0)
+        {
+            var bucketSec = _duration.TotalSeconds / density.Length;
+            if (bucketSec > 0)
+            {
+                var baseline = layout.Density.Bottom - 1;
+                var maxHeight = Math.Max(3, layout.Density.Height - 3);
+                var width = (int)Math.Ceiling(layout.Density.Width);
+                var stepPx = visible / Math.Max(1, layout.Density.Width);
+                var fill = new StreamGeometry();
+                var topProfile = new StreamGeometry();
+                using (var g = fill.Open())
+                using (var p = topProfile.Open())
+                {
+                    g.BeginFigure(new Point(layout.Density.Left, baseline), true);
+                    var profileStarted = false;
+                    for (var i = 0; i < width; i++)
+                    {
+                        var sec = _viewStartSeconds + (i + 0.5) * stepPx;
+                        var value = SampleEnvelope(density, sec, bucketSec);
+                        var h = Math.Max(0, value * maxHeight);
+                        var px = layout.Density.Left + i + 0.5;
+                        var py = baseline - h;
+                        g.LineTo(new Point(px, py));
+
+                        if (!profileStarted)
+                        {
+                            p.BeginFigure(new Point(px, py), false);
+                            profileStarted = true;
+                        }
+                        else
+                        {
+                            p.LineTo(new Point(px, py));
+                        }
+                    }
+
+                    g.LineTo(new Point(layout.Density.Right, baseline));
+                    g.EndFigure(true);
+
+                    if (profileStarted)
+                    {
+                        p.EndFigure(false);
+                    }
+                }
+
+                densityFill = fill;
+                densityOutline = topProfile;
+            }
+        }
+
+        var built = new CachedStaticLayers(key, rulerTicks, waveGeometry, maxPeak, densityFill, densityOutline);
+        _cachedStaticLayers = built;
+        return built;
+    }
+
+    private static void DrawRuler(DrawingContext context, TimelineLayout layout, CachedStaticLayers staticLayers)
+    {
+        foreach (var (x, text, labelX) in staticLayers.RulerTicks)
+        {
+            context.DrawLine(GridPen, new Point(x, layout.Ruler.Bottom), new Point(x, layout.Highlight.Bottom));
             context.DrawText(text, new Point(labelX, layout.Ruler.Top + 3));
         }
     }
 
-    private void DrawWaveform(DrawingContext context, TimelineLayout layout)
+    private void DrawWaveform(DrawingContext context, TimelineLayout layout, CachedStaticLayers staticLayers)
     {
         var peaks = _waveform?.AudioPeaks;
         if (peaks is null || peaks.Length == 0)
@@ -676,41 +803,13 @@ public sealed class ClipTimelineControl : Control
             return;
         }
 
-        var bucketSec = _duration.TotalSeconds / peaks.Length;
-        if (bucketSec <= 0)
-        {
-            return;
-        }
-
-        var centerY = layout.Wave.Top + layout.Wave.Height / 2;
-        var halfHeight = Math.Max(2, layout.Wave.Height / 2 - 3);
-        var visible = VisibleDuration.TotalSeconds;
-        var stepPx = visible / Math.Max(1, layout.Wave.Width);
-
-        // 先按像素采样上下包络（开方压缩动态范围），再生成轻微圆角的波形柱。
-        var maxPeak = 0.0;
-        var barCount = Math.Max(1, (int)Math.Ceiling(layout.Wave.Width / BarStepPx));
-        var heights = new double[barCount];
-        for (var i = 0; i < barCount; i++)
-        {
-            var sec = _viewStartSeconds + (i + 0.5) * BarStepPx * stepPx;
-            var peak = Math.Clamp(SampleEnvelope(peaks, sec, bucketSec), 0f, 1f);
-            if (peak > maxPeak)
-            {
-                maxPeak = peak;
-            }
-
-            // 开方压缩动态范围：安静录像（峰值 ~0.01）也能看出起伏，响的段仍接近满幅。
-            heights[i] = Math.Max(1.0, Math.Sqrt(peak) * halfHeight);
-        }
-
-        if (maxPeak <= 0.001)
+        if (staticLayers.WaveMaxPeak <= 0.001 || staticLayers.WaveGeometry is not { } geometry)
         {
             DrawText(context, "（该视频没有可用的音频波形）", layout.Wave.Left + 12, layout.Wave.Top + layout.Wave.Height / 2 - 7, 10, MutedTextBrush);
             return;
         }
 
-        var geometry = BuildWaveBars(layout, centerY, heights);
+        var centerY = layout.Wave.Top + layout.Wave.Height / 2;
         // 中线先画，波形柱压在其上，只在柱间缝隙里透出一点基线。
         context.DrawLine(WaveGuidePen, new Point(layout.Plot.Left, centerY - 0.5), new Point(layout.Plot.Right, centerY - 0.5));
 
@@ -733,72 +832,13 @@ public sealed class ClipTimelineControl : Control
         }
     }
 
-    private void DrawDensity(DrawingContext context, TimelineLayout layout)
+    private static void DrawDensity(DrawingContext context, CachedStaticLayers staticLayers)
     {
-        var peaks = _waveform?.AudioPeaks;
-        var density = _waveform?.DanmakuDensity;
-        var count = density?.Length ?? 0;
-        if (peaks is not null && peaks.Length > 0 && count != peaks.Length)
+        if (staticLayers.DensityFill is { } fill && staticLayers.DensityOutline is { } topProfile)
         {
-            count = Math.Min(count, peaks.Length);
+            context.DrawGeometry(DensityFillBrush, null, fill);
+            context.DrawGeometry(null, DensityOutlinePen, topProfile);
         }
-
-        if (density is null || count == 0)
-        {
-            return;
-        }
-
-        var bucketSec = _duration.TotalSeconds / density.Length;
-        if (bucketSec <= 0)
-        {
-            return;
-        }
-
-        var baseline = layout.Density.Bottom - 1;
-        var maxHeight = Math.Max(3, layout.Density.Height - 3);
-        var visible = VisibleDuration.TotalSeconds;
-        var width = (int)Math.Ceiling(layout.Density.Width);
-        var stepPx = visible / Math.Max(1, layout.Density.Width);
-
-        // 填充：顶部 #F59E0B 45% → 底部 0 的垂直渐变；描边只画顶部轮廓，避免整圈描边太“表格”。
-        var fill = new StreamGeometry();
-        var topProfile = new StreamGeometry();
-        using (var g = fill.Open())
-        using (var p = topProfile.Open())
-        {
-            g.BeginFigure(new Point(layout.Density.Left, baseline), true);
-            var profileStarted = false;
-            for (var i = 0; i < width; i++)
-            {
-                var sec = _viewStartSeconds + (i + 0.5) * stepPx;
-                var value = SampleEnvelope(density, sec, bucketSec);
-                var h = Math.Max(0, value * maxHeight);
-                var px = layout.Density.Left + i + 0.5;
-                var py = baseline - h;
-                g.LineTo(new Point(px, py));
-
-                if (!profileStarted)
-                {
-                    p.BeginFigure(new Point(px, py), false);
-                    profileStarted = true;
-                }
-                else
-                {
-                    p.LineTo(new Point(px, py));
-                }
-            }
-
-            g.LineTo(new Point(layout.Density.Right, baseline));
-            g.EndFigure(true);
-
-            if (profileStarted)
-            {
-                p.EndFigure(false);
-            }
-        }
-
-        context.DrawGeometry(DensityFillBrush, null, fill);
-        context.DrawGeometry(null, DensityOutlinePen, topProfile);
     }
 
     private void DrawHighlights(DrawingContext context, TimelineLayout layout)

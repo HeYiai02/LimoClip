@@ -22,4 +22,11 @@ public interface IHighlightEventRepository
         CancellationToken ct = default);
 
     Task ClearAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// 清理早于 <paramref name="olderThan"/> 且未绑定任何录制会话（<c>RecordingSessionId IS NULL</c>）的散落高能记录；
+    /// 已绑定录像会话的高能标记保留，不影响历史录像剪辑推荐。
+    /// </summary>
+    Task<int> PruneUnboundOlderThanAsync(DateTimeOffset olderThan, CancellationToken ct = default)
+        => Task.FromResult(0);
 }

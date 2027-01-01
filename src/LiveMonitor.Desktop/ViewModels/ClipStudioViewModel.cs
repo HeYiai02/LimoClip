@@ -667,7 +667,7 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
             StatusText = ClipStudioStatusText.VideoLoaded(Path.GetFileName(videoPath), ClipExportTaskViewModel.FormatTime(metadata.Duration));
             Export.NotifyAvailabilityChanged();
 
-            _ = LoadWaveformAsync(videoPath, danmakuPath, metadata.Duration, waveformCt);
+            _ = LoadWaveformAsync(videoPath, danmakuPath, _danmakuItems, metadata.Duration, waveformCt);
         }
         catch (OperationCanceledException)
         {
@@ -841,13 +841,14 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
     private async Task LoadWaveformAsync(
         string videoPath,
         string? danmakuPath,
+        IReadOnlyList<RecordedDanmakuItem>? preloadedMappedDanmaku,
         TimeSpan duration,
         CancellationToken ct)
     {
         try
         {
             var waveform = await _waveforms
-                .GetWaveformAsync(videoPath, duration, danmakuPath, 2000, ct)
+                .GetWaveformAsync(videoPath, duration, danmakuPath, preloadedMappedDanmaku, 2000, ct)
                 .ConfigureAwait(true);
             if (ct.IsCancellationRequested || _disposed)
             {

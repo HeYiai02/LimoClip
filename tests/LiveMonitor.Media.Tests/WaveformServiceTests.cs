@@ -194,6 +194,97 @@ public sealed class WaveformServiceTests : IDisposable
             service.GetWaveformAsync(Path.Combine(_workDir, "nope.mkv"), TimeSpan.FromSeconds(1)));
     }
 
+    [Fact]
+    public async Task Companion_danmaku_added_after_initial_cache_invalidates_cached_zero_density()
+    {
+        if (FfmpegPath is null)
+        {
+            return;
+        }
+
+        var video = GenerateVideo("late-dm.mp4", withAudio: true, seconds: 2);
+        var jsonl = Path.Combine(_workDir, "late-dm.jsonl");
+        var service = new WaveformService(FfmpegPath, _cacheDir);
+
+        // 首次尚无弹幕文件，写入全 0 弹幕密度缓存。
+        var initial = await service.GetWaveformAsync(video, TimeSpan.FromSeconds(2), jsonl, bucketCount: 20);
+        Assert.Equal(0, initial.MaxDanmakuPerBucket);
+
+        // 随后补齐伴随弹幕文件，必须失效旧缓存并算出真实弹幕密度。
+        await File.WriteAllLinesAsync(jsonl,
+        [
+            "{\"type\":\"meta\",\"version\":1}",
+            "{\"type\":\"dm\",\"offsetMs\":100,\"uname\":\"u1\",\"text\":\"t1\"}",
+            "{\"type\":\"dm\",\"offsetMs\":120,\"uname\":\"u2\",\"text\":\"t2\"}"
+        ]);
+
+        var updated = await service.GetWaveformAsync(video, TimeSpan.FromSeconds(2), jsonl, bucketCount: 20);
+        Assert.Equal(2, updated.MaxDanmakuPerBucket);
+        Assert.Equal(1.0f, updated.DanmakuDensity[1]);
+    }
+
+    [Fact]
+    public async Task Preloaded_mapped_danmaku_is_aggregated_without_reopening_jsonl_on_disk()
+    {
+        if (FfmpegPath is null)
+        {
+            return;
+        }
+
+        var video = GenerateVideo("preloaded.mp4", withAudio: true, seconds: 2);
+        var jsonl = Path.Combine(_workDir, "preloaded.jsonl");
+        await File.WriteAllTextAsync(jsonl, "{\"type\":\"meta\",\"version\":1}\n");
+
+        var preloaded = new[]
+        {
+            new LiveMonitor.Core.Models.RecordedDanmakuItem(500, "u1", "a", false, false),
+            new LiveMonitor.Core.Models.RecordedDanmakuItem(520, "u2", "b", false, false),
+            new LiveMonitor.Core.Models.RecordedDanmakuItem(1500, "u3", "c", false, false),
+        };
+
+        // 用独占锁锁死磁盘上的 jsonl，证明传入 preloadedMappedDanmaku 时完全不会二次打开 jsonl 文件。
+        using var exclusiveLock = new FileStream(jsonl, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var waveform = await new WaveformService(FfmpegPath, _cacheDir)
+            .GetWaveformAsync(video, TimeSpan.FromSeconds(2), jsonl, preloaded, bucketCount: 20);
+
+        Assert.Equal(2, waveform.MaxDanmakuPerBucket);
+        Assert.Equal(1.0f, waveform.DanmakuDensity[5]);
+        Assert.Equal(0.5f, waveform.DanmakuDensity[15]);
+    }
+
+    [Fact]
+    public async Task Writing_cache_prunes_oldest_waveform_files_beyond_capacity()
+    {
+        if (FfmpegPath is null)
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(_cacheDir);
+        var baseTime = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        for (var i = 0; i < 5; i++)
+        {
+            var oldFile = Path.Combine(_cacheDir, $"old-{i}.wf.json");
+            await File.WriteAllTextAsync(oldFile, "{}");
+            File.SetLastWriteTimeUtc(oldFile, baseTime.AddMinutes(i));
+        }
+
+        var video = GenerateVideo("prune.mp4", withAudio: true, seconds: 1);
+        var service = new WaveformService(FfmpegPath, _cacheDir, maxCacheFiles: 3);
+        await service.GetWaveformAsync(video, TimeSpan.FromSeconds(1), bucketCount: 20);
+
+        var remaining = Directory.GetFiles(_cacheDir, "*.wf.json")
+            .Select(Path.GetFileName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        Assert.Equal(3, remaining.Count);
+        Assert.DoesNotContain("old-0.wf.json", remaining);
+        Assert.DoesNotContain("old-1.wf.json", remaining);
+        Assert.DoesNotContain("old-2.wf.json", remaining);
+        Assert.Contains("old-3.wf.json", remaining);
+        Assert.Contains("old-4.wf.json", remaining);
+    }
+
     private string GenerateVideo(string fileName, bool withAudio, double seconds = 2)
     {
         var path = Path.Combine(_workDir, fileName);

@@ -334,11 +334,11 @@ public sealed class AppServices : IDisposable
         var ffmpegPath = FfmpegLocator.TryLocate(out var located)
             ? located
             : Path.Combine(AppContext.BaseDirectory, FfmpegLocator.RelativePath);
-        var videoProbe = new VideoProbeService(ffmpegPath);
-        var waveforms = new WaveformService(ffmpegPath);
-        var liveWaveforms = new LiveWaveformDeltaExtractor(ffmpegPath);
-        var encoders = new HardwareEncoderDetector(ffmpegPath);
         var clipJobGuard = new ProcessJobGuard();
+        var videoProbe = new VideoProbeService(ffmpegPath, jobGuard: clipJobGuard);
+        var waveforms = new WaveformService(ffmpegPath, jobGuard: clipJobGuard);
+        var liveWaveforms = new LiveWaveformDeltaExtractor(ffmpegPath, clipJobGuard);
+        var encoders = new HardwareEncoderDetector(ffmpegPath, clipJobGuard);
         var clips = new ClipExporter(
             ffmpegPath,
             clipJobGuard,

@@ -2035,6 +2035,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
                 // 清流换成新地址后需要重新解析并拉起播放，否则会继续拉旧 URL。
                 if (streamUrlChanged && tile.HasRoom && tile.PlayerView is not null)
                 {
+                    _players.InvalidateRoomStatusCache(roomId);
                     await _players.StartAsync(tile, ct).ConfigureAwait(true);
                 }
             }
@@ -2977,6 +2978,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable,
     Task IRoomCatalogHost.ReflowWorkspaceAsync(CancellationToken ct) => ReflowAutoAsync(ct);
 
     void IRoomCatalogHost.SyncDanmakuSubscriptions() => SyncDanmakuSubscriptions();
+
+    bool? IRoomCatalogHost.TryGetActiveLiveStatus(Guid roomId)
+    {
+        if (_services.Recordings.IsRecording(roomId))
+        {
+            return true;
+        }
+
+        return _players.TryGetKnownLiveStatus(roomId);
+    }
 
     WorkspaceLayoutSnapshot? IWorkspaceLayoutProfileHost.CaptureSnapshot()
     {

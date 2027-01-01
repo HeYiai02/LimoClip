@@ -17,8 +17,7 @@ public sealed class DanmakuSessionHandle : IDisposable
     private readonly object _deliveryGate = new();
     private int _disposed;
     private long _messageCount;
-    private readonly object _blockedUsersGate = new();
-    private readonly HashSet<string> _blockedUsers = new();
+    private readonly BoundedUniqueCounter<string> _blockedUsers = new(20_000, StringComparer.Ordinal);
 
     internal DanmakuSessionHandle(DanmakuManager manager, RoomKey key, PlatformType platform, string roomId)
     {
@@ -40,16 +39,7 @@ public sealed class DanmakuSessionHandle : IDisposable
     public long MessageCount => Interlocked.Read(ref _messageCount);
 
     /// <summary>该句柄累计观测到的被独轮车过滤器拦截的不同用户数。</summary>
-    public int BlockedUserCount
-    {
-        get
-        {
-            lock (_blockedUsersGate)
-            {
-                return _blockedUsers.Count;
-            }
-        }
-    }
+    public int BlockedUserCount => _blockedUsers.Count;
 
     /// <summary>批量弹幕事件（后台线程、每 batchInterval 触发一次）。</summary>
     public event Action<IReadOnlyList<DanmakuMessage>>? MessagesReceived;
@@ -77,13 +67,7 @@ public sealed class DanmakuSessionHandle : IDisposable
         Interlocked.Add(ref _messageCount, count);
     }
 
-    internal void RecordBlockedUser(string senderUid)
-    {
-        lock (_blockedUsersGate)
-        {
-            _blockedUsers.Add(senderUid);
-        }
-    }
+    internal void RecordBlockedUser(string senderUid) => _blockedUsers.TryAdd(senderUid, out _);
 
     internal void RaiseMessages(IReadOnlyList<DanmakuMessage> batch)
     {

@@ -11,6 +11,56 @@ namespace LiveMonitor.Desktop.Tests.Player;
 public sealed class AudioMeterLogicTests
 {
     [Fact]
+    public void InMemoryMeterFilter_UsesMinimalOverallRmsMeasurementWithoutDiskFile()
+    {
+        Assert.Equal(
+            "@meter:lavfi=[astats=metadata=1:reset=5:measure_perchannel=none:measure_overall=RMS_level]",
+            AudioMeterLogic.InMemoryMeterFilter);
+        Assert.DoesNotContain("file=", AudioMeterLogic.InMemoryMeterFilter);
+        Assert.Equal("af-metadata/meter/lavfi.astats.Overall.RMS_level", AudioMeterLogic.RmsMetadataPropertyPath);
+        Assert.Equal("af-metadata/meter", AudioMeterLogic.MeterMetadataPropertyPath);
+    }
+
+    [Theory]
+    [InlineData("-21.060356", -21.060356)]
+    [InlineData("  \"-14.25\"  ", -14.25)]
+    [InlineData("{\"lavfi.astats.Overall.RMS_level\":\"-18.5\"}", -18.5)]
+    [InlineData("{\"other\":\"1\",\"lavfi.astats.Overall.RMS_level\":\"-32.125\",\"tail\":\"2\"}", -32.125)]
+    [InlineData("lavfi.astats.Overall.RMS_level=-9.75\n", -9.75)]
+    public void ParseRmsDecibels_ParsesDirectScalarJsonMapAndLegacyLog(string raw, double expected)
+    {
+        var parsed = AudioMeterLogic.ParseRmsDecibels(raw);
+        Assert.NotNull(parsed);
+        Assert.Equal(expected, parsed.Value, precision: 6);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("{}")]
+    [InlineData("-inf")]
+    [InlineData("{\"lavfi.astats.Overall.RMS_level\":\"-inf\"}")]
+    [InlineData("{\"lavfi.astats.Overall.RMS_level\":\"nan\"}")]
+    public void ParseRmsDecibels_SilenceInfOrInvalid_ReturnsNull(string? raw)
+    {
+        Assert.Null(AudioMeterLogic.ParseRmsDecibels(raw));
+    }
+
+    [Theory]
+    [InlineData(true, PlayerState.Playing, false, true)]
+    [InlineData(true, PlayerState.Playing, true, false)]
+    [InlineData(false, PlayerState.Playing, false, false)]
+    [InlineData(true, PlayerState.Loading, false, false)]
+    public void ShouldSampleMeter_RequiresAttachedPlayingAndUnpaused(
+        bool attached,
+        PlayerState state,
+        bool paused,
+        bool expected)
+    {
+        Assert.Equal(expected, AudioMeterLogic.ShouldSampleMeter(attached, state, paused));
+    }
+
+    [Fact]
     public void BuildMeterFilter_EscapesWindowsDriveLetter()
     {
         var filter = AudioMeterLogic.BuildMeterFilter(@"E:\temp\meter-abc.txt");

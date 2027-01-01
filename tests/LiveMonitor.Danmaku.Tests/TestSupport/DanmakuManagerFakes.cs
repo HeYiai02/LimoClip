@@ -323,6 +323,8 @@ public sealed class InMemoryHighlightEventRepository : IHighlightEventRepository
         }
     }
 
+    public DateTimeOffset? LastPrunedCutoff { get; private set; }
+
     public Task ClearAsync(CancellationToken ct = default)
     {
         lock (_gate)
@@ -331,6 +333,16 @@ public sealed class InMemoryHighlightEventRepository : IHighlightEventRepository
         }
 
         return Task.CompletedTask;
+    }
+
+    public Task<int> PruneUnboundOlderThanAsync(DateTimeOffset olderThan, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            LastPrunedCutoff = olderThan;
+            var removed = _events.RemoveAll(e => e.RecordingSessionId is null && e.TriggerTime < olderThan);
+            return Task.FromResult(removed);
+        }
     }
 }
 

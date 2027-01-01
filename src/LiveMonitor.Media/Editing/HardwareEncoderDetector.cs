@@ -21,13 +21,15 @@ public sealed class HardwareEncoderDetector : IHardwareEncoderDetector
     ];
 
     private readonly string _ffmpegPath;
+    private readonly Recording.ProcessJobGuard? _jobGuard;
     private readonly SemaphoreSlim _lock = new(1, 1);
     private string? _cachedEncoder;
 
-    public HardwareEncoderDetector(string ffmpegPath)
+    public HardwareEncoderDetector(string ffmpegPath, Recording.ProcessJobGuard? jobGuard = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ffmpegPath);
         _ffmpegPath = ffmpegPath;
+        _jobGuard = jobGuard;
     }
 
     /// <summary>最近一次探测过程摘要，例如 <c>h264_nvenc=失败; ...; 选定 libx264</c>。</summary>
@@ -112,6 +114,8 @@ public sealed class HardwareEncoderDetector : IHardwareEncoderDetector
             {
                 return false;
             }
+
+            _jobGuard?.TryAssign(process);
 
             // 必须持续排空 stderr，否则 qsv/amf 的初始化告警可能塞满管道导致 WaitForExit 卡死。
             var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);

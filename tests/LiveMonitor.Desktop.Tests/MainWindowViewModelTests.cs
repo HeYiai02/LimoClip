@@ -853,7 +853,6 @@ public sealed class MainWindowViewModelTests
         public void ShowLoading(string? detail = null) { }
         public void ShowOffline(string? detail = null) { }
         public void ShowFailed(string? detail = null) { }
-        public bool TryAdoptSessionFrom(IWorkspacePlayer source, string? detail = null) => false;
         public void Dispose() { }
     }
 }

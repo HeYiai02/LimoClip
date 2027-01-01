@@ -842,8 +842,6 @@ public sealed class FocusRenderInvariantTests
         {
         }
 
-        public bool TryAdoptSessionFrom(IWorkspacePlayer source, string? detail = null) => false;
-
         public void Dispose()
         {
             _disposed = true;

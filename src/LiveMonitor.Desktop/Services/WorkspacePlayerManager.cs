@@ -16,11 +16,15 @@ public sealed class WorkspacePlayerManager : IDisposable
 {
     private sealed record DropBaseline(long Drops, DateTimeOffset SampledAt, int BadCycles);
 
+    private sealed record CachedRoomStatus(RoomStatus Status, DateTimeOffset FetchedAt, string RawUrl, string? Cookie);
+
     private readonly AppServices _services;
     private readonly Dictionary<string, CancellationTokenSource> _starts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CancellationTokenSource> _offlinePolls = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CancellationTokenSource> _qualityDebounces = new(StringComparer.Ordinal);
     private readonly Dictionary<string, RoomStatus> _statuses = new(StringComparer.Ordinal);
+    private readonly Dictionary<Guid, CachedRoomStatus> _statusCache = new();
+    private readonly Dictionary<string, Guid> _roomByPane = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DropBaseline> _dropBaselines = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _retryCounts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CancellationTokenSource> _retryDelays = new(StringComparer.Ordinal);
@@ -33,6 +37,8 @@ public sealed class WorkspacePlayerManager : IDisposable
     private readonly HashSet<string> _pendingInitialPanes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _downgradedMaxHeights = new(StringComparer.Ordinal);
     private readonly Func<GpuLoadSnapshot>? _gpuLoad;
+    private readonly Func<DateTimeOffset> _clock;
+    internal static readonly TimeSpan RoomStatusCacheTtl = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan OfflinePollDelay = TimeSpan.FromSeconds(60);
     private bool _disposed;
 
@@ -44,27 +50,103 @@ public sealed class WorkspacePlayerManager : IDisposable
     private bool _adaptiveQualityDegraded;
 
     public WorkspacePlayerManager(AppServices services)
-        : this(services, static () => new MpvPlayerView(), null)
+        : this(services, static () => new MpvPlayerView(), null, null)
     {
     }
 
     /// <summary>
-    /// 测试/宿主接缝：注入假播放器工厂避免启动真实 mpv，并可注入 GPU 负载采样
-    /// （生产由主窗口状态栏的 nvidia-smi 指标提供；为空时只保留按丢帧率的逐窗格降档）。
+    /// 测试/宿主接缝：注入假播放器工厂避免启动真实 mpv，并可注入 GPU 负载采样与测试时钟。
     /// </summary>
     internal WorkspacePlayerManager(
         AppServices services,
         Func<IWorkspacePlayer> createPlayer,
-        Func<GpuLoadSnapshot>? gpuLoadProvider = null)
+        Func<GpuLoadSnapshot>? gpuLoadProvider = null,
+        Func<DateTimeOffset>? clock = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(createPlayer);
         _services = services;
         _createPlayer = createPlayer;
         _gpuLoad = gpuLoadProvider;
+        _clock = clock ?? (static () => DateTimeOffset.UtcNow);
         _dropTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _dropTimer.Tick += (_, _) => InspectDrops();
         _dropTimer.Start();
+    }
+
+    internal void InvalidateRoomStatusCache(Guid liveRoomId)
+    {
+        if (liveRoomId == Guid.Empty)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            _statusCache.Remove(liveRoomId);
+        }
+    }
+
+    internal bool? TryGetKnownLiveStatus(Guid liveRoomId)
+    {
+        if (liveRoomId == Guid.Empty || _disposed)
+        {
+            return null;
+        }
+
+        lock (_gate)
+        {
+            foreach (var (paneId, player) in _playerByPane)
+            {
+                if (_roomByPane.TryGetValue(paneId, out var trackedRoomId)
+                    && trackedRoomId == liveRoomId
+                    && player.State == PlayerState.Playing)
+                {
+                    return true;
+                }
+            }
+
+            if (_statusCache.TryGetValue(liveRoomId, out var cached)
+                && _clock() - cached.FetchedAt <= RoomStatusCacheTtl)
+            {
+                return cached.Status.IsLive;
+            }
+        }
+
+        return null;
+    }
+
+    private bool TryGetCachedLiveRoomStatus(Guid liveRoomId, string rawUrl, string? cookie, out RoomStatus status)
+    {
+        lock (_gate)
+        {
+            if (_statusCache.TryGetValue(liveRoomId, out var cached)
+                && cached.Status.IsLive
+                && cached.Status.AvailableQualities.Count > 0
+                && _clock() - cached.FetchedAt <= RoomStatusCacheTtl
+                && string.Equals(cached.RawUrl, rawUrl, StringComparison.Ordinal)
+                && string.Equals(cached.Cookie, cookie, StringComparison.Ordinal))
+            {
+                status = cached.Status;
+                return true;
+            }
+        }
+
+        status = null!;
+        return false;
+    }
+
+    private void CacheRoomStatus(Guid liveRoomId, string rawUrl, string? cookie, RoomStatus status)
+    {
+        if (liveRoomId == Guid.Empty)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            _statusCache[liveRoomId] = new CachedRoomStatus(status, _clock(), rawUrl, cookie);
+        }
     }
 
     /// <summary>
@@ -99,68 +181,17 @@ public sealed class WorkspacePlayerManager : IDisposable
         lock (_gate)
         {
             _playerByPane[tile.PaneId] = player;
-            if (tile.HasRoom && !_statuses.ContainsKey(tile.PaneId))
+            if (tile.HasRoom)
             {
-                _pendingInitialPanes.Add(tile.PaneId);
+                _roomByPane[tile.PaneId] = tile.LiveRoomId;
+                if (!_statuses.ContainsKey(tile.PaneId))
+                {
+                    _pendingInitialPanes.Add(tile.PaneId);
+                }
             }
         }
 
         return player;
-    }
-
-    /// <summary>
-    /// 方案切换时把旧窗格的播放会话（mpv context）交给新窗格的新播放器控件，
-    /// 旧控件立即摘下，新控件挂载后直接用同一路流继续渲染。
-    /// </summary>
-    public bool TransferPlayer(RoomTileViewModel oldTile, RoomTileViewModel newTile)
-    {
-        ArgumentNullException.ThrowIfNull(oldTile);
-        ArgumentNullException.ThrowIfNull(newTile);
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
-        if (oldTile.PlayerView is not { } oldPlayer)
-        {
-            return false;
-        }
-
-        // 会话迁移不再由管理器判断具体类型：目标句柄自己决定能不能接管来源会话。
-        var newPlayer = _createPlayer();
-        WirePlayer(newTile, newPlayer);
-        if (!newPlayer.TryAdoptSessionFrom(oldPlayer, oldTile.DetailText))
-        {
-            // 迁移失败（来源无会话/实现不兼容）：丢弃新句柄，旧窗格保持原状，调用方走重建路径。
-            newPlayer.Dispose();
-            return false;
-        }
-
-        oldTile.PlayerView = null;
-        lock (_gate)
-        {
-            _playerByPane.Remove(oldTile.PaneId);
-            _playerByPane[newTile.PaneId] = newPlayer;
-            if (!string.Equals(oldTile.PaneId, newTile.PaneId, StringComparison.Ordinal))
-            {
-                _pendingInitialPanes.Remove(oldTile.PaneId);
-                if (_statuses.Remove(oldTile.PaneId, out var migratedStatus))
-                {
-                    _statuses[newTile.PaneId] = migratedStatus;
-                }
-
-                if (_autoCompactPanes.Remove(oldTile.PaneId))
-                {
-                    _autoCompactPanes.Add(newTile.PaneId);
-                }
-
-                if (_downgradedMaxHeights.Remove(oldTile.PaneId, out var maxHeight))
-                {
-                    _downgradedMaxHeights[newTile.PaneId] = maxHeight;
-                }
-            }
-        }
-
-        oldPlayer.Dispose();
-        newTile.PlayerView = newPlayer;
-        return true;
     }
 
     private void WirePlayer(RoomTileViewModel tile, IWorkspacePlayer player)
@@ -223,10 +254,16 @@ public sealed class WorkspacePlayerManager : IDisposable
                 {
                     _pendingInitialPanes.Remove(tile.PaneId);
                     _statuses.Remove(tile.PaneId);
+                    _roomByPane.Remove(tile.PaneId);
                 }
 
                 player.ShowOffline("房间已被移除");
                 return;
+            }
+
+            lock (_gate)
+            {
+                _roomByPane[tile.PaneId] = room.Id;
             }
 
             tile.Alias = room.Alias;
@@ -240,72 +277,117 @@ public sealed class WorkspacePlayerManager : IDisposable
             var provider = _services.Platforms.GetProvider(room.Platform);
             var cookie = await _services.Credentials.GetCookieAsync(room.Platform, cts.Token);
 
-            // 20~30 路同时进入时，把真正的外部解析（B站 HTTP / yt-dlp 进程）限制为 4 路并发，
-            // 避免 CLI 进程风暴；播放器起播本身不占这个信号量。
+            // 布局宿主切换（平铺 <-> 自由画布 / 主副屏 / 窗格互换）短时间内重建同一房间播放器时，
+            // 直接复用近期解析出的直播状态，避免重复打平台接口与拉起 yt-dlp；起播失败时自动失效回源。
             RoomStatus status;
-            // 这里不能用 ConfigureAwait(false)：后续 SetCompactMode/ShowFailed 会直接写
-            // Avalonia 控件，必须回到调用方（UI）的 SynchronizationContext。
-            await _parseGate.WaitAsync(cts.Token);
-            try
+            var usedCachedStatus = TryGetCachedLiveRoomStatus(room.Id, room.RawUrl, cookie, out var cachedStatus);
+            if (usedCachedStatus)
             {
-                status = await provider.GetRoomStatusAsync(room.RoomId, cookie, cts.Token);
+                status = cachedStatus;
             }
-            finally
+            else
             {
+                // 20~30 路同时进入时，把真正的外部解析（B站 HTTP / yt-dlp 进程）限制为 4 路并发，
+                // 避免 CLI 进程风暴；播放器起播本身不占这个信号量。
+                // 这里不能用 ConfigureAwait(false)：后续 SetCompactMode/ShowFailed 会直接写
+                // Avalonia 控件，必须回到调用方（UI）的 SynchronizationContext。
+                await _parseGate.WaitAsync(cts.Token);
                 try
                 {
-                    _parseGate.Release();
+                    status = await provider.GetRoomStatusAsync(room.RoomId, cookie, cts.Token);
                 }
-                catch (ObjectDisposedException)
+                finally
                 {
+                    try
+                    {
+                        _parseGate.Release();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
                 }
+
+                CacheRoomStatus(room.Id, room.RawUrl, cookie, status);
             }
 
-            tile.Status = status;
-            tile.StateText = status.IsLive ? RoomStatusText.Live : RoomStatusText.Offline;
-            tile.DetailText = status.IsLive ? status.Title : RoomStatusText.OfflineDetail(OfflinePollDelay);
-
-            if (!status.IsLive || status.AvailableQualities.Count == 0)
+            async Task ApplyResolvedStatusAndPlayAsync(RoomStatus resolved, bool allowCachedRetry)
             {
+                tile.Status = resolved;
+                tile.StateText = resolved.IsLive ? RoomStatusText.Live : RoomStatusText.Offline;
+                tile.DetailText = resolved.IsLive ? resolved.Title : RoomStatusText.OfflineDetail(OfflinePollDelay);
+
+                if (!resolved.IsLive || resolved.AvailableQualities.Count == 0)
+                {
+                    lock (_gate)
+                    {
+                        _pendingInitialPanes.Remove(tile.PaneId);
+                        _statuses[tile.PaneId] = resolved;
+                    }
+
+                    player.ShowOffline("主播未开播");
+                    ScheduleOfflinePoll(tile);
+                    return;
+                }
+
+                int activeRoomCount;
                 lock (_gate)
                 {
                     _pendingInitialPanes.Remove(tile.PaneId);
-                    _statuses[tile.PaneId] = status;
+                    _statuses[tile.PaneId] = resolved;
+                    _dropBaselines.Remove(tile.PaneId);
+                    _downgradedMaxHeights.Remove(tile.PaneId);
+                    _autoCompactPanes.Remove(tile.PaneId);
+                    activeRoomCount = CountActiveRoomsLocked();
                 }
 
-                player.ShowOffline("主播未开播");
-                ScheduleOfflinePoll(tile);
-                return;
+                var quality = ChooseQuality(resolved, ViewHeight(player), activeRoomCount);
+                if (quality is null)
+                {
+                    player.ShowOffline("没有可用画质");
+                    return;
+                }
+
+                player.SetCompactMode(_adaptiveCompact);
+                try
+                {
+                    await player.PlayAsync(quality, cts.Token);
+                }
+                catch (Exception) when (allowCachedRetry && !_disposed && !cts.IsCancellationRequested)
+                {
+                    InvalidateRoomStatusCache(room.Id);
+                    RoomStatus refreshed;
+                    await _parseGate.WaitAsync(cts.Token);
+                    try
+                    {
+                        refreshed = await provider.GetRoomStatusAsync(room.RoomId, cookie, cts.Token);
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            _parseGate.Release();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                    }
+
+                    CacheRoomStatus(room.Id, room.RawUrl, cookie, refreshed);
+                    await ApplyResolvedStatusAndPlayAsync(refreshed, allowCachedRetry: false);
+                    return;
+                }
+
+                if (!_disposed && player.State == PlayerState.Playing)
+                {
+                    NotifyPlayerBecamePlaying(tile, player);
+                }
+
+                // 起播时窗格可能还没完成布局（Bounds.Height=0），按 720P 起播；
+                // 起播后拿到真实高度再纠正一次，单路/大窗才能升到原画。
+                await ApplyQualityAsync(tile, player);
             }
 
-            int activeRoomCount;
-            lock (_gate)
-            {
-                _pendingInitialPanes.Remove(tile.PaneId);
-                _statuses[tile.PaneId] = status;
-                _dropBaselines.Remove(tile.PaneId);
-                _downgradedMaxHeights.Remove(tile.PaneId);
-                _autoCompactPanes.Remove(tile.PaneId);
-                activeRoomCount = CountActiveRoomsLocked();
-            }
-
-            var quality = ChooseQuality(status, ViewHeight(player), activeRoomCount);
-            if (quality is null)
-            {
-                player.ShowOffline("没有可用画质");
-                return;
-            }
-
-            player.SetCompactMode(_adaptiveCompact);
-            await player.PlayAsync(quality, cts.Token);
-            if (!_disposed && player.State == PlayerState.Playing)
-            {
-                NotifyPlayerBecamePlaying(tile, player);
-            }
-
-            // 起播时窗格可能还没完成布局（Bounds.Height=0），按 720P 起播；
-            // 起播后拿到真实高度再纠正一次，单路/大窗才能升到原画。
-            await ApplyQualityAsync(tile, player);
+            await ApplyResolvedStatusAndPlayAsync(status, allowCachedRetry: usedCachedStatus);
         }
         catch (OperationCanceledException)
         {
@@ -898,6 +980,7 @@ public sealed class WorkspacePlayerManager : IDisposable
             }
 
             _statuses.Remove(paneId);
+            _roomByPane.Remove(paneId);
             _dropBaselines.Remove(paneId);
             _retryCounts.Remove(paneId);
             _playerByPane.Remove(paneId);
@@ -949,6 +1032,8 @@ public sealed class WorkspacePlayerManager : IDisposable
             _qualityDebounces.Clear();
             _retryDelays.Clear();
             _statuses.Clear();
+            _statusCache.Clear();
+            _roomByPane.Clear();
             _dropBaselines.Clear();
             _retryCounts.Clear();
             trackedPlayers = _playerByPane.Values.ToArray();
@@ -973,6 +1058,7 @@ public sealed class WorkspacePlayerManager : IDisposable
         }
 
         ClearTimersForPane(tile.PaneId);
+        InvalidateRoomStatusCache(tile.LiveRoomId);
 
         try
         {
@@ -1087,6 +1173,8 @@ public sealed class WorkspacePlayerManager : IDisposable
         {
             return;
         }
+
+        InvalidateRoomStatusCache(tile.LiveRoomId);
 
         int attempt;
         CancellationTokenSource? cts = null;

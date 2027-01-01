@@ -22,4 +22,16 @@ public interface IWaveformService
         string? companionDanmakuPath = null,
         int bucketCount = 2000,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// 获取源视频的双波形数据；当调用方已加载并完成分片时间轴映射的弹幕列表时可直接传入，避免重复读盘解析 .jsonl。
+    /// </summary>
+    Task<WaveformData> GetWaveformAsync(
+        string videoPath,
+        TimeSpan duration,
+        string? companionDanmakuPath,
+        IReadOnlyList<RecordedDanmakuItem>? preloadedMappedDanmaku,
+        int bucketCount = 2000,
+        CancellationToken ct = default)
+        => GetWaveformAsync(videoPath, duration, companionDanmakuPath, bucketCount, ct);
 }

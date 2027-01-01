@@ -327,4 +327,37 @@ public sealed class HighlightEventRepositoryTests
         Assert.Equal(highlightEvent.TriggerTime, reloaded.TriggerTime);
         Assert.Equal(highlightEvent.TriggerReason, reloaded.TriggerReason);
     }
+
+    [Fact]
+    public async Task PruneUnboundOlderThanAsync_DeletesOnlyOldUnboundRows_AndKeepsBoundOrRecentRows()
+    {
+        await using var test = await TestDatabase.CreateAsync();
+        var repository = new HighlightEventRepository(test.Database);
+        var sessionId = Guid.NewGuid();
+        var cutoff = BaseTime.AddDays(-30);
+
+        var oldUnbound = new HighlightEvent(PlatformType.Bilibili, "room-1", BaseTime.AddDays(-31), 8.0, 1.0, "old-unbound");
+        var oldBound = new HighlightEvent(PlatformType.Bilibili, "room-1", BaseTime.AddDays(-60), 9.0, 1.0, "old-bound")
+        {
+            RecordingSessionId = sessionId,
+            RecordingOffsetMs = 15_000
+        };
+        var boundaryUnbound = new HighlightEvent(PlatformType.Douyu, "room-2", cutoff, 7.0, 1.0, "boundary-unbound");
+        var recentUnbound = new HighlightEvent(PlatformType.Twitch, "room-3", BaseTime.AddDays(-2), 6.0, 1.0, "recent-unbound");
+
+        await repository.AddAsync(oldUnbound);
+        await repository.AddAsync(oldBound);
+        await repository.AddAsync(boundaryUnbound);
+        await repository.AddAsync(recentUnbound);
+
+        var deleted = await repository.PruneUnboundOlderThanAsync(cutoff);
+        var remaining = await repository.GetRecentAsync(10);
+
+        Assert.Equal(1, deleted);
+        Assert.Equal(3, remaining.Count);
+        Assert.DoesNotContain(remaining, e => e.TriggerReason == "old-unbound");
+        Assert.Contains(remaining, e => e.TriggerReason == "old-bound");
+        Assert.Contains(remaining, e => e.TriggerReason == "boundary-unbound");
+        Assert.Contains(remaining, e => e.TriggerReason == "recent-unbound");
+    }
 }

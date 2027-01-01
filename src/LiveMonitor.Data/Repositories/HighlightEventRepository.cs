@@ -135,6 +135,19 @@ public sealed class HighlightEventRepository : IHighlightEventRepository
         await command.ExecuteNonQueryAsync(ct);
     }
 
+    public async Task<int> PruneUnboundOlderThanAsync(DateTimeOffset olderThan, CancellationToken ct = default)
+    {
+        await using var connection = _database.OpenConnection();
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            DELETE FROM HighlightEvents
+            WHERE RecordingSessionId IS NULL
+              AND TriggerTime < $cutoff;
+            """;
+        command.Parameters.AddWithValue("$cutoff", ToDb(olderThan));
+        return await command.ExecuteNonQueryAsync(ct);
+    }
+
     private static HighlightEvent ReadEvent(SqliteDataReader reader)
     {
         var id = SqliteValues.ToGuid(reader.GetString(0));

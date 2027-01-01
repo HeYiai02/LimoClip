@@ -54,13 +54,20 @@ public sealed class DanmakuManager : IAsyncDisposable
 
     private volatile IHighlightEventEnricher? _highlightEventEnricher;
 
+    /// <summary>全局独轮车已拦用户去重窗口上限（超出后 FIFO 驱逐并结转基数）。</summary>
+    public const int MaxTrackedBlockedUsers = 50_000;
+
+    /// <summary>未关联录制会话的散落高能历史保留时长。</summary>
+    public static readonly TimeSpan UnboundHighlightRetention = TimeSpan.FromDays(30);
+
     private IReadOnlyList<DanmakuBlockKeyword> _keywords = Array.Empty<DanmakuBlockKeyword>();
     private HighlightRuleOptions _highlightRules = HighlightRuleOptions.Default;
     private bool _unicycleEnabled;
     private bool _initialized;
     private int _disposed;
-    private readonly object _unicycleUsersGate = new();
-    private readonly HashSet<(PlatformType Platform, string SenderUid)> _unicycleBlockedUsers = new();
+    private int _prunedOnce;
+    private readonly BoundedUniqueCounter<(PlatformType Platform, string SenderUid)> _unicycleBlockedUsers =
+        new(MaxTrackedBlockedUsers);
 
     /// <summary>
     /// 创建弹幕会话管理器。构造后仍需 <see cref="InitializeAsync"/> 才能 <see cref="Acquire"/>。
@@ -108,17 +115,8 @@ public sealed class DanmakuManager : IAsyncDisposable
     /// <summary>全局累计被拦截的独轮车用户数变化时触发，参数为变化后的累计值（非增量）。</summary>
     public event Action<int>? UnicycleBlockedUserCountChanged;
 
-    /// <summary>全局累计被独轮车过滤器拦截的不同用户数（跨所有会话、进程生命周期内累加）。</summary>
-    public int UnicycleBlockedUserCount
-    {
-        get
-        {
-            lock (_unicycleUsersGate)
-            {
-                return _unicycleBlockedUsers.Count;
-            }
-        }
-    }
+    /// <summary>全局累计被独轮车过滤器拦截的不同用户数（跨所有会话、进程生命周期内累加，内存受有界窗口约束）。</summary>
+    public int UnicycleBlockedUserCount => _unicycleBlockedUsers.Count;
 
     /// <summary>
     /// 可选的广播/落盘前补全钩子。录制中心在开始录制后挂接，用于把高能事件绑定到
@@ -138,6 +136,24 @@ public sealed class DanmakuManager : IAsyncDisposable
     public async Task InitializeAsync(CancellationToken ct = default)
     {
         ThrowIfDisposed();
+
+        if (Interlocked.Exchange(ref _prunedOnce, 1) == 0)
+        {
+            try
+            {
+                await _highlightEventRepository
+                    .PruneUnboundOlderThanAsync(_clock() - UnboundHighlightRetention, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Log($"清理历史散落高能事件失败：{ex.Message}");
+            }
+        }
 
         var loaded = await LoadSettingsAsync(ct).ConfigureAwait(false);
         RoomSession[] sessions;
@@ -212,6 +228,24 @@ public sealed class DanmakuManager : IAsyncDisposable
     public async Task ReloadSettingsAsync(CancellationToken ct = default)
     {
         ThrowIfDisposed();
+
+        if (Interlocked.Exchange(ref _prunedOnce, 1) == 0)
+        {
+            try
+            {
+                await _highlightEventRepository
+                    .PruneUnboundOlderThanAsync(_clock() - UnboundHighlightRetention, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Log($"清理历史散落高能事件失败：{ex.Message}");
+            }
+        }
 
         var loaded = await LoadSettingsAsync(ct).ConfigureAwait(false);
         RoomSession[] sessions;
@@ -692,15 +726,9 @@ public sealed class DanmakuManager : IAsyncDisposable
             }
         }
 
-        int total;
-        lock (_unicycleUsersGate)
+        if (!_unicycleBlockedUsers.TryAdd((session.Platform, senderUid), out var total))
         {
-            if (!_unicycleBlockedUsers.Add((session.Platform, senderUid)))
-            {
-                return; // 该用户此前已被计数，不重复触发变更事件。
-            }
-
-            total = _unicycleBlockedUsers.Count;
+            return; // 该用户仍在去重窗口内，不重复触发变更事件。
         }
 
         var handler = UnicycleBlockedUserCountChanged;

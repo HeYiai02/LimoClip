@@ -32,6 +32,30 @@ internal static class ClipTimelineViewLogic
         double Zoom,
         double ViewStartSeconds);
 
+    /// <summary>静态波形/密度/刻度图层的缓存键（不含播放头与入出点，使播放推进与选区拖拽直接复用几何）。</summary>
+    internal readonly record struct StaticLayerCacheKey(
+        LiveMonitor.Core.Models.WaveformData? Waveform,
+        long DurationTicks,
+        int WidthPx,
+        int HeightPx,
+        long QuantizedZoom,
+        long QuantizedViewStart);
+
+    public static StaticLayerCacheKey CreateStaticCacheKey(
+        LiveMonitor.Core.Models.WaveformData? waveform,
+        TimeSpan duration,
+        double width,
+        double height,
+        double zoom,
+        double viewStartSeconds)
+        => new(
+            waveform,
+            duration.Ticks,
+            (int)Math.Round(width * 2),
+            (int)Math.Round(height * 2),
+            (long)Math.Round(zoom * 100_000),
+            (long)Math.Round(viewStartSeconds * 10_000));
+
     /// <summary>缩放变化是否足够大（小于阈值视为无变化，避免无谓重绘）。</summary>
     public static bool IsMeaningfulZoomChange(double currentZoom, double nextZoom) =>
         Math.Abs(nextZoom - currentZoom) >= MinZoomChangeEpsilon;

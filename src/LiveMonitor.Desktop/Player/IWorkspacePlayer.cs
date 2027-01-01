@@ -73,11 +73,4 @@ public interface IWorkspacePlayer : IPlayerController, IDisposable
 
     /// <summary>起播或播放过程中失败时展示失败态。</summary>
     void ShowFailed(string? detail = null);
-
-    /// <summary>
-    /// 方案切换时尝试接管另一个句柄持有的底层播放会话（MpvContext），保持画面/音频不中断。
-    /// 来源句柄类型不兼容或没有可迁移会话时返回 false，并保持双方状态不变（新句柄可安全 Dispose）。
-    /// 具体类型校验由实现方完成，管理器不再对句柄实现类型做判断。
-    /// </summary>
-    bool TryAdoptSessionFrom(IWorkspacePlayer source, string? detail = null);
 }

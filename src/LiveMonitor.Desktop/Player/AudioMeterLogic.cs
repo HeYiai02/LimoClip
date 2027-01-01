@@ -29,8 +29,83 @@ internal static class AudioMeterLogic
     /// <summary>历史孤儿电平临时文件的清理阈值（超过 1 小时未修改）。</summary>
     internal static readonly TimeSpan StaleMeterFileAge = TimeSpan.FromHours(1);
 
-    /// <summary>电平临时文件通配符。</summary>
+    /// <summary>电平临时文件通配符（仅用于清理旧版本遗留孤儿文件）。</summary>
     internal const string MeterFilePattern = "meter-*.txt";
+
+    /// <summary>纯内存采样滤镜：带 @meter 标签且只计算整体 RMS_level，不写磁盘、不计算每声道冗余统计量。</summary>
+    internal const string InMemoryMeterFilter =
+        "@meter:lavfi=[astats=metadata=1:reset=5:measure_perchannel=none:measure_overall=RMS_level]";
+
+    /// <summary>mpv 直接读取整体 RMS dB 标量的属性路径。</summary>
+    internal const string RmsMetadataPropertyPath = "af-metadata/meter/lavfi.astats.Overall.RMS_level";
+
+    /// <summary>mpv 读取 @meter 滤镜完整元数据 JSON 的兜底属性路径。</summary>
+    internal const string MeterMetadataPropertyPath = "af-metadata/meter";
+
+    private const string RmsMetadataKey = "lavfi.astats.Overall.RMS_level";
+
+    /// <summary>
+    /// 从 mpv <c>af-metadata</c> 属性返回值（直接标量、JSON 键值对象）或旧版日志文本解析有限 RMS dB 值；
+    /// 静音（<c>-inf</c>）、空对象或非法文本返回 <see langword="null"/>。
+    /// </summary>
+    internal static double? ParseRmsDecibels(string? metadataText)
+    {
+        if (string.IsNullOrWhiteSpace(metadataText))
+        {
+            return null;
+        }
+
+        if (FindLastRmsDecibels(metadataText) is { } fromLog)
+        {
+            return fromLog;
+        }
+
+        ReadOnlySpan<char> span = metadataText.AsSpan().Trim();
+        var keyIndex = span.IndexOf(RmsMetadataKey.AsSpan(), StringComparison.Ordinal);
+        if (keyIndex >= 0)
+        {
+            var afterKey = span[(keyIndex + RmsMetadataKey.Length)..];
+            var colonIndex = afterKey.IndexOf(':');
+            if (colonIndex < 0)
+            {
+                return null;
+            }
+
+            afterKey = afterKey[(colonIndex + 1)..].TrimStart();
+            if (afterKey.Length > 0 && afterKey[0] == '"')
+            {
+                afterKey = afterKey[1..];
+                var endQuote = afterKey.IndexOf('"');
+                if (endQuote < 0)
+                {
+                    return null;
+                }
+
+                span = afterKey[..endQuote];
+            }
+            else
+            {
+                var endDelim = afterKey.IndexOfAny([',', '}', '\r', '\n']);
+                span = (endDelim < 0 ? afterKey : afterKey[..endDelim]).Trim();
+            }
+        }
+        else if (span.Length >= 2 && span[0] == '"' && span[^1] == '"')
+        {
+            span = span[1..^1].Trim();
+        }
+
+        if (double.TryParse(span, NumberStyles.Float, CultureInfo.InvariantCulture, out var decibels)
+            && double.IsFinite(decibels))
+        {
+            return decibels;
+        }
+
+        return null;
+    }
+
+    /// <summary>当前周期是否应通过内存属性采样音频电平：仅在已挂滤镜、播放中且未暂停时采样。</summary>
+    internal static bool ShouldSampleMeter(bool meterAttached, PlayerState state, bool paused)
+        => meterAttached && state == PlayerState.Playing && !paused;
 
     /// <summary>
     /// 构造挂到 mpv <c>af</c> 上的 astats filter。ffmpeg 的 filter 参数以 ':' 分隔，
