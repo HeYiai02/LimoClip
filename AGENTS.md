@@ -23,7 +23,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 test 
 - 环境变量的作用：`DOTNET_ROOT=<解析到的 SDK 目录>`、`DOTNET_CLI_HOME=.dotnet-home`、`NUGET_PACKAGES=.nuget/packages`、`TEMP/TMP/APPDATA/LOCALAPPDATA` 都指到仓库内目录；否则 MSBuild 会因系统临时目录不可写报 `MSB1025`。
 - 离线构建：NuGet 包已还原在 `.nuget/packages`（`--no-restore` 即可编译）。**禁止新增 NuGet 包**，会破坏离线还原；确需新依赖先与维护者确认。
 - 第三方二进制（libmpv / yt-dlp / ffmpeg）在 `tools/`，不进 Git：`tools/ffmpeg/ffmpeg.exe` 是否存在决定大量媒体测试是否真跑（缺失时用例直接 `return`，xUnit 仍记 Passed）。CI 使用 `scripts/fetch-tools.ps1 -WithFfmpeg`。
-- 测试基线（v0.8.0 复核补丁与运行期/结构优化后，Release）：5 套共 **3488 通过 / 0 失败** —— Danmaku 128、Platforms 909、Media 325、Data 39、Desktop 2087（Desktop 单跑约 23 s，五套并行总耗时约 30 s）。
+- 测试基线（v0.8.1，Release）：5 套共 **3488 通过 / 0 失败** —— Danmaku 128、Platforms 909、Media 325、Data 39、Desktop 2087（Desktop 单跑约 23 s，五套并行总耗时约 30 s）。
 - 只跑单项目 / 单测类更快：
 
 ```powershell

@@ -2,13 +2,13 @@
 .SYNOPSIS
     一键构建并打包 LimoClip Windows x64 自包含免环境绿色版 Release ZIP。
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Version v0.8.0
+    powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Version v0.8.1
 #>
 
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [string]$Version = "v0.8.0",
+    [string]$Version = "v0.8.1",
 
     [Parameter(Mandatory = $false)]
     [string]$Configuration = "Release",
