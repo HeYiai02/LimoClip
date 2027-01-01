@@ -613,7 +613,101 @@ public sealed class FocusRenderInvariantTests
 
                 Assert.True(player.IsPaused);
                 Assert.True(player.IsMuted);
+
+                // 第二次退出焦点：此前恢复任务虽在中途被取消，但原始快照为播放态，
+                // 本次退出焦点必须重新恢复播放并解除暂停（不得误判为用户手动暂停而永久卡死）。
+                player.PlayHook = null;
+                now = now.AddSeconds(20);
                 viewModel.ExitFocus();
+                Assert.NotNull(viewModel.LastFocusResumeTask);
+                await viewModel.LastFocusResumeTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.False(player.IsPaused, "二次退出焦点后后台窗格不得残留暂停态。");
+                Assert.Equal(PlayerState.Playing, player.State);
+            });
+    }
+
+    [Fact]
+    public async Task Focus_enable_master_mute_during_focus_then_exit_and_unmute_restores_original_unmuted_room()
+    {
+        LiveRoom r1 = null!;
+        await ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context => r1 = await ViewModelTestHarness.AddRoomAsync(context, 1, "交叉静音主播1", roomId: "cs_fcross_1"),
+            async (_, viewModel) =>
+            {
+                await viewModel.AddRoomToWorkspaceAsync(r1.Id, startPlayback: false);
+                var tile = viewModel.WorkspaceTiles.Single(t => t.HasRoom);
+                var player = new RecordingWorkspacePlayer();
+                tile.PlayerView = player;
+                player.SetMute(false); // 进入焦点前用户已开启该房间声音
+
+                viewModel.ApplyFocusTileState(tile);
+                viewModel.PrepareFocusBackgroundPanes();
+                Assert.True(player.IsMuted);
+
+                // 焦点期间开启全局静音 → 退出焦点 → 解除全局静音。
+                viewModel.ToggleMasterMute();
+                Assert.True(viewModel.IsMasterMuted);
+
+                viewModel.ExitFocus();
+                Assert.True(player.IsMuted);
+
+                viewModel.ToggleMasterMute();
+                Assert.False(viewModel.IsMasterMuted);
+                Assert.False(player.IsMuted, "解除全局静音后应恢复进入焦点前的有声状态，而非焦点临时静音态。");
+            });
+    }
+
+    [Fact]
+    public async Task Focus_disable_master_mute_during_focus_unmutes_overlay_keeps_background_muted_and_restores_on_exit()
+    {
+        LiveRoom r1 = null!;
+        await ViewModelTestHarness.RunMainWindowAsync(
+            TestClassName,
+            async context => r1 = await ViewModelTestHarness.AddRoomAsync(context, 1, "交叉静音主播2", roomId: "cs_fcross_2"),
+            async (_, viewModel) =>
+            {
+                await viewModel.AddRoomToWorkspaceAsync(r1.Id, startPlayback: false);
+                var tile = viewModel.WorkspaceTiles.Single(t => t.HasRoom);
+                tile.Status = new RoomStatus(
+                    tile.RoomId,
+                    PlatformType.CustomStream,
+                    "直播标题",
+                    "主播",
+                    true,
+                    [new StreamQuality("720p", "高清", 720, 30, "https://example.com/live.flv", new Dictionary<string, string>())]);
+
+                var tilePlayer = new RecordingWorkspacePlayer();
+                tile.PlayerView = tilePlayer;
+                tilePlayer.SetMute(false); // 开启全局静音前原本有声
+
+                RecordingWorkspacePlayer? focusOverlay = null;
+                viewModel.FocusPlayerFactory = _ =>
+                {
+                    focusOverlay = new RecordingWorkspacePlayer();
+                    return focusOverlay;
+                };
+                viewModel.FocusStartupDelay = static (_, _) => Task.CompletedTask;
+
+                // 1. 先开启全局静音
+                viewModel.ToggleMasterMute();
+                Assert.True(tilePlayer.IsMuted);
+
+                // 2. 全局静音期间进入焦点全屏：浮层初始静音
+                await viewModel.ToggleFocusAsync(tile);
+                Assert.NotNull(focusOverlay);
+                Assert.True(focusOverlay!.IsMuted);
+
+                // 3. 焦点期间关闭全局静音：焦点浮层必须立即开声，而后台隐藏窗格必须继续静音防双声
+                viewModel.ToggleMasterMute();
+                Assert.False(viewModel.IsMasterMuted);
+                Assert.False(focusOverlay.IsMuted, "焦点期间解除全局静音后，焦点浮层应立即恢复出声。");
+                Assert.True(tilePlayer.IsMuted, "焦点尚未退出时，隐藏后台窗格不得提前解除静音。");
+
+                // 4. 退出焦点后：后台窗格应恢复全局静音前的原始有声状态
+                viewModel.ExitFocus();
+                Assert.False(tilePlayer.IsMuted, "退出焦点后后台窗格应恢复全局静音前的有声状态。");
             });
     }
 

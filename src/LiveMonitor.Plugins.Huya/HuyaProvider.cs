@@ -63,7 +63,7 @@ public sealed class HuyaProvider : IPlatformProvider
             return RoomStatus.Offline(snapshot.RoomId, PlatformType.Huya, snapshot.RoomName, snapshot.Nick);
         }
 
-        var qualities = HuyaProviderParsing.BuildQualities(snapshot, cookie);
+        var qualities = HuyaProviderParsing.BuildQualities(snapshot, snapshot.EffectiveCookie);
         return new RoomStatus(
             snapshot.RoomId,
             PlatformType.Huya,

@@ -154,21 +154,20 @@ public sealed class TwitchProvider : IPlatformProvider
         string? normalizedCookie,
         CancellationToken ct)
     {
-        YtDlpResult result;
-        try
+        var result = await RunYtDlpOnceAsync(channel, normalizedCookie, ct).ConfigureAwait(false);
+
+        if (result.ExitCode != 0 && normalizedCookie is not null)
         {
-            result = await _runner
-                .RunJsonAsync($"{PlatformDefaults.TwitchBase}/{Uri.EscapeDataString(channel)}", normalizedCookie, ct)
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            throw new InvalidOperationException(
-                $"调用 yt-dlp 解析 Twitch 频道 {channel} 失败：{ex.Message}", ex);
+            var initialStderr = PlatformDefaults.TrimForError(result.StandardError);
+            if (!TwitchProviderParsing.IsOffline(initialStderr))
+            {
+                // 登录 Cookie 过期导致 yt-dlp 兜底失败时，自动去掉 Cookie 降级匿名重试一次。
+                var anonymousResult = await RunYtDlpOnceAsync(channel, cookie: null, ct).ConfigureAwait(false);
+                if (anonymousResult.ExitCode == 0 || TwitchProviderParsing.IsOffline(PlatformDefaults.TrimForError(anonymousResult.StandardError)))
+                {
+                    result = anonymousResult;
+                }
+            }
         }
 
         if (result.ExitCode != 0)
@@ -198,6 +197,25 @@ public sealed class TwitchProvider : IPlatformProvider
         {
             throw new InvalidOperationException(
                 $"yt-dlp 返回的 Twitch JSON 无法解析：{PlatformDefaults.TrimForError(json)}", ex);
+        }
+    }
+
+    private async Task<YtDlpResult> RunYtDlpOnceAsync(string channel, string? cookie, CancellationToken ct)
+    {
+        try
+        {
+            return await _runner
+                .RunJsonAsync($"{PlatformDefaults.TwitchBase}/{Uri.EscapeDataString(channel)}", cookie, ct)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"调用 yt-dlp 解析 Twitch 频道 {channel} 失败：{ex.Message}", ex);
         }
     }
 
@@ -374,7 +392,9 @@ public sealed class TwitchProvider : IPlatformProvider
                 || !data.TryGetProperty("streamPlaybackAccessToken", out var accessToken)
                 || accessToken.ValueKind != JsonValueKind.Object)
             {
-                return null;
+                return !string.IsNullOrWhiteSpace(authToken)
+                    ? await RequestPlaybackAccessTokenAsync(channel, authToken: null, ct).ConfigureAwait(false)
+                    : null;
             }
 
             var value = JsonRead.String(accessToken, "value");

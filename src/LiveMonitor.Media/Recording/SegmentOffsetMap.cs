@@ -73,9 +73,21 @@ public sealed record SegmentOffsetMap(
             var duration = Math.Max(0d, segment.Duration.TotalSeconds);
             var originalStart = segment.StartOffset?.TotalSeconds ?? cumulativeOriginalStart;
             var trim = index < trims.Count ? Math.Max(0d, trims[index].TotalSeconds) : 0d;
+            if (index > 0 && trim > 0d)
+            {
+                var previous = entries[index - 1];
+                var previousOriginalEnd = previous.OriginalStartSeconds + previous.OriginalDurationSeconds;
+                if (originalStart > previousOriginalEnd)
+                {
+                    // 墙钟起点晚于上一段末尾但仍发生了开头重叠裁剪（流内 PTS 回退重叠），
+                    // 说明重连耗时被 CDN 缓存 GOP 吸收，本段首帧对应的原始时间轴起点应回退对齐到重叠处。
+                    originalStart = Math.Max(0d, previousOriginalEnd - trim);
+                }
+            }
+
             var content = Math.Max(0d, duration - trim);
             entries.Add(new SegmentOffsetEntry(originalStart, duration, trim, mergedStart));
-            cumulativeOriginalStart += duration;
+            cumulativeOriginalStart = originalStart + duration;
             mergedStart += content;
         }
 

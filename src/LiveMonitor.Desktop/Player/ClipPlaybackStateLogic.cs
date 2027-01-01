@@ -79,15 +79,20 @@ internal static class ClipPlaybackStateLogic
 
     /// <summary>
     /// 结束文件事件的处理分类：Stop/Quit 由主动停止引起、忽略；
-    /// Error 在加载阶段用于唤醒等待的加载任务，其余阶段标记失败；EOF 在已加载时触发收尾。
+    /// Error 在存在挂起加载（含首次加载与同步重载）时用于唤醒等待任务，其余阶段标记失败；
+    /// EOF 仅在离线文件已加载时触发收尾（边录边剪分片尾部不视为播放结束）。
     /// </summary>
-    public static ClipEndAction ClassifyEnd(ClipEndReason reason, bool isLoaded, bool isLoading) =>
+    public static ClipEndAction ClassifyEnd(
+        ClipEndReason reason,
+        bool isLoaded,
+        bool hasPendingLoad,
+        bool isLive = false) =>
         reason switch
         {
             ClipEndReason.Stop or ClipEndReason.Quit => ClipEndAction.Ignore,
-            ClipEndReason.Error when isLoading => ClipEndAction.FailWhileLoading,
+            ClipEndReason.Error when hasPendingLoad => ClipEndAction.FailWhileLoading,
             ClipEndReason.Error => ClipEndAction.Fail,
-            ClipEndReason.Eof when isLoaded => ClipEndAction.Complete,
+            ClipEndReason.Eof when isLoaded && !isLive => ClipEndAction.Complete,
             _ => ClipEndAction.Ignore
         };
 }

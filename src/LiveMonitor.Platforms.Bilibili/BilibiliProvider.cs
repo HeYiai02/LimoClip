@@ -118,10 +118,40 @@ public sealed class BilibiliProvider : IPlatformProvider
     {
         var candidate = ExtractRoomId(roomId);
         var normalizedCookie = PlatformDefaults.NormalizeCookie(cookie);
+        if (normalizedCookie is null)
+        {
+            return await GetRoomStatusCoreAsync(candidate, cookie: null, ct).ConfigureAwait(false);
+        }
 
+        try
+        {
+            return await GetRoomStatusCoreAsync(candidate, normalizedCookie, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && (ex is HttpRequestException or InvalidOperationException))
+        {
+            try
+            {
+                return await GetRoomStatusCoreAsync(candidate, cookie: null, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                throw ex;
+            }
+        }
+    }
+
+    private async Task<RoomStatus> GetRoomStatusCoreAsync(
+        string candidate,
+        string? cookie,
+        CancellationToken ct)
+    {
         using var roomDocument = await GetJsonAsync(
             $"{_apiBase}/room/v1/Room/get_info?room_id={Uri.EscapeDataString(candidate)}",
-            normalizedCookie,
+            cookie,
             ct).ConfigureAwait(false);
 
         EnsureCode(roomDocument.RootElement, "B 站房间信息");
@@ -139,7 +169,7 @@ public sealed class BilibiliProvider : IPlatformProvider
 
         var title = JsonRead.String(data, "title") ?? string.Empty;
         var liveStatus = JsonRead.Int(data, "live_status");
-        var anchorName = await GetAnchorNameAsync(canonicalRoomId, normalizedCookie, ct).ConfigureAwait(false)
+        var anchorName = await GetAnchorNameAsync(canonicalRoomId, cookie, ct).ConfigureAwait(false)
             ?? $"Bilibili_{canonicalRoomId}";
 
         if (liveStatus == 0)
@@ -147,7 +177,7 @@ public sealed class BilibiliProvider : IPlatformProvider
             return RoomStatus.Offline(canonicalRoomId, Platform, title, anchorName);
         }
 
-        var quality = await GetStreamAsync(canonicalRoomId, null, normalizedCookie, ct).ConfigureAwait(false);
+        var quality = await GetStreamCoreAsync(canonicalRoomId, DefaultQn, cookie, ct).ConfigureAwait(false);
         if (quality is null)
         {
             throw new InvalidOperationException("B 站直播接口未返回可播放的流地址。");
@@ -179,15 +209,47 @@ public sealed class BilibiliProvider : IPlatformProvider
             ? parsed
             : DefaultQn;
 
+        if (normalizedCookie is null)
+        {
+            return await GetStreamCoreAsync(canonicalRoomId, requestedQn, cookie: null, ct).ConfigureAwait(false);
+        }
+
+        try
+        {
+            return await GetStreamCoreAsync(canonicalRoomId, requestedQn, normalizedCookie, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && (ex is HttpRequestException or InvalidOperationException))
+        {
+            try
+            {
+                return await GetStreamCoreAsync(canonicalRoomId, requestedQn, cookie: null, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                throw ex;
+            }
+        }
+    }
+
+    private async Task<StreamQuality?> GetStreamCoreAsync(
+        string canonicalRoomId,
+        int requestedQn,
+        string? cookie,
+        CancellationToken ct)
+    {
         var url = $"{_apiBase}/xlive/web-room/v2/index/getRoomPlayInfo"
             + $"?room_id={Uri.EscapeDataString(canonicalRoomId)}"
             + "&protocol=0,1&format=0,1,2&codec=0,1"
             + $"&qn={requestedQn}"
             + "&platform=web&ptype=8&dolby=5&panorama=1";
 
-        using var document = await GetJsonAsync(url, normalizedCookie, ct).ConfigureAwait(false);
+        using var document = await GetJsonAsync(url, cookie, ct).ConfigureAwait(false);
         EnsureCode(document.RootElement, "B 站播放信息");
-        return ParseQuality(document.RootElement, canonicalRoomId, normalizedCookie, requestedQn);
+        return ParseQuality(document.RootElement, canonicalRoomId, cookie, requestedQn);
     }
 
     private async Task<JsonDocument> GetJsonAsync(string url, string? cookie, CancellationToken ct)
@@ -208,7 +270,9 @@ public sealed class BilibiliProvider : IPlatformProvider
         if (!response.IsSuccessStatusCode)
         {
             throw new HttpRequestException(
-                $"B 站接口 HTTP {(int)response.StatusCode}：{PlatformDefaults.TrimForError(body)}");
+                $"B 站接口 HTTP {(int)response.StatusCode}：{PlatformDefaults.TrimForError(body)}",
+                inner: null,
+                response.StatusCode);
         }
 
         try

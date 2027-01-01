@@ -111,4 +111,27 @@ public sealed class PlayerLoadCycleTests
         Assert.True(second.IsCurrent);
         Assert.Same(second, cycle.Pending);
     }
+
+    [Fact]
+    public void CancelPending_AdvancesGenerationSoOldLoadIsNoLongerCurrent()
+    {
+        var cycle = new PlayerLoadCycle();
+        var load = cycle.Begin("加载超时");
+
+        cycle.CancelPending();
+
+        Assert.False(load.IsCurrent, "停止播放或摘除上下文调用 CancelPending 后，旧加载的 catch 分支不得再被视为当前代际。");
+    }
+
+    [Fact]
+    public void PendingDispatched_BeforeMarkDispatched_DoesNotExposeUndispatchedLoadToStaleEvents()
+    {
+        var cycle = new PlayerLoadCycle();
+        var load = cycle.Begin("起播超时");
+
+        Assert.Null(cycle.PendingDispatched);
+
+        load.MarkDispatched();
+        Assert.Same(load, cycle.PendingDispatched);
+    }
 }

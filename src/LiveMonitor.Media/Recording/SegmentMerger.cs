@@ -80,6 +80,7 @@ public static class SegmentOverlapPlanner
             // 优先用墙钟起点：虎牙 CDN 每次重连都从缓存关键帧重发，ffmpeg 报告的时间轴起点
             // 与真实播放位置存在偏差；墙钟起点配合实测时长能更准确地还原分片的播放位置。
             var start = segment.StartOffset?.TotalSeconds ?? segment.SourceTimelineStartSeconds;
+            var effectiveStart = start;
 
             var overlap = 0d;
             if (start is { } startSeconds && previousEnd is { } endSeconds)
@@ -105,6 +106,11 @@ public static class SegmentOverlapPlanner
                     if (streamOverlap > overlap)
                     {
                         overlap = streamOverlap;
+                        if (streamOverlap > MinimumTrimSeconds && previousEnd is { } prevWallEnd)
+                        {
+                            // 流内时间轴证实两段无缝重叠，重连耗时已被 CDN 缓存 GOP 吸收，对齐原始时间轴起点避免后续墙钟终点虚高。
+                            effectiveStart = Math.Max(0d, prevWallEnd - streamOverlap);
+                        }
                     }
                 }
             }
@@ -117,7 +123,7 @@ public static class SegmentOverlapPlanner
 
             trims.Add(TimeSpan.FromSeconds(trimSeconds));
 
-            if (start is { } timelineStart && durationSeconds > 0)
+            if (effectiveStart is { } timelineStart && durationSeconds > 0)
             {
                 previousEnd = timelineStart + durationSeconds;
             }
@@ -248,6 +254,9 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
         _jobGuard = jobGuard;
     }
 
+    /// <summary>测试接缝：覆盖分片时长探测超时上限（null 时按文件大小动态计算）。</summary>
+    internal TimeSpan? MeasureTimeoutOverride { get; init; }
+
     /// <summary>按分片总字节数估算合并超时（保底 20 MB/s 吞吐，钳制在 120~3600 秒）。</summary>
     internal static TimeSpan ComputeMergeTimeout(long totalSizeBytes)
     {
@@ -272,7 +281,7 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
         }
 
         // 非空但无法解封装的分片（例如进程被杀时写坏尾部）在这里剔除，避免 concat 静默产出残缺文件。
-        var (readable, unreadable) = await MeasureDurationsAsync(usable, ct).ConfigureAwait(false);
+        var (readable, unreadable, hasUncleanSegment) = await MeasureDurationsAsync(usable, ct).ConfigureAwait(false);
         skipped.AddRange(unreadable.Select(name => $"{name}（无法解析）"));
         if (readable.Count == 0)
         {
@@ -289,8 +298,8 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
         var tailRetried = false;
         while (true)
         {
-            // 降级重试后只剩一段时也必须走 concat 校验，不能直接 File.Move 一个可能损坏的分片。
-            var forceConcat = attempt.Count < readable.Count;
+            // 降级重试后只剩一段，或单分片探测发现尾部非零退出时，也必须走 concat 重封装校验，不能直接 File.Move 残缺分片。
+            var forceConcat = attempt.Count < readable.Count || hasUncleanSegment;
             var result = await TryMergeCoreAsync(outputPath, attempt, ct, forceConcat).ConfigureAwait(false);
             if (result.Merged)
             {
@@ -455,35 +464,35 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
     /// 直接用文件时长计算重叠更准；单分片同样测量，既回填实际时长（例如重试合并时初始时长为 0），
     /// 也拦截进程异常退出写坏的残缺单分片。
     /// </summary>
-    private async Task<(List<RecordedSegment> Readable, List<string> Unreadable)> MeasureDurationsAsync(
+    private async Task<(List<RecordedSegment> Readable, List<string> Unreadable, bool HasUncleanSegment)> MeasureDurationsAsync(
         IReadOnlyList<RecordedSegment> segments,
         CancellationToken ct)
     {
         var readable = new List<RecordedSegment>(segments.Count);
         var unreadable = new List<string>();
+        var hasUncleanSegment = false;
         foreach (var segment in segments)
         {
-            var duration = await TryMeasureDurationAsync(segment.Path, ct).ConfigureAwait(false);
+            var (duration, cleanExit) = await TryMeasureDurationAsync(segment.Path, ct).ConfigureAwait(false);
             if (duration is { } value && value > TimeSpan.Zero)
             {
                 readable.Add(segment with { Duration = value });
-            }
-            else if (duration is null)
-            {
-                // 文件存在但 ffmpeg 无法解封装 → 视为损坏分片，合并前剔除。
-                unreadable.Add(Path.GetFileName(segment.Path));
+                if (!cleanExit)
+                {
+                    hasUncleanSegment = true;
+                }
             }
             else
             {
-                // 时长测不出但与 ffmpeg 通信正常（例如刚起录的空流）：保留原时长交给 concat。
-                readable.Add(segment);
+                // 文件存在但 ffmpeg 无法解封装出任何有效帧（或探测超时）→ 视为损坏分片，合并前剔除。
+                unreadable.Add(Path.GetFileName(segment.Path));
             }
         }
 
-        return (readable, unreadable);
+        return (readable, unreadable, hasUncleanSegment);
     }
 
-    private async Task<TimeSpan?> TryMeasureDurationAsync(string path, CancellationToken ct)
+    private async Task<(TimeSpan? Duration, bool CleanExit)> TryMeasureDurationAsync(string path, CancellationToken ct)
     {
         var nullTarget = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
         try
@@ -518,66 +527,73 @@ public sealed class FfmpegSegmentMerger : ISegmentMerger
             using var process = new Process { StartInfo = startInfo };
             if (!process.Start())
             {
-                return null;
+                return (null, false);
             }
 
             TryAssignJob(process);
 
-            var stderrTask = process.StandardError.ReadToEndAsync(ct);
-            long lastOutTimeMicroseconds = 0;
-            while (true)
-            {
-                string? line;
-                try
-                {
-                    line = await process.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    TryKill(process);
-                    throw;
-                }
-
-                if (line is null)
-                {
-                    break;
-                }
-
-                const string prefix = "out_time_us=";
-                if (line.StartsWith(prefix, StringComparison.Ordinal) &&
-                    long.TryParse(
-                        line.AsSpan(prefix.Length),
-                        NumberStyles.Integer,
-                        CultureInfo.InvariantCulture,
-                        out var value) &&
-                    value > 0)
-                {
-                    lastOutTimeMicroseconds = value;
-                }
-            }
-
+            var timeout = MeasureTimeoutOverride ?? ComputeMergeTimeout(TryGetFileLength(path));
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+            timeoutCts.CancelAfter(timeout);
+
+            var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+            long lastOutTimeMicroseconds = 0;
             try
             {
+                while (true)
+                {
+                    var line = await process.StandardOutput.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
+                    if (line is null)
+                    {
+                        break;
+                    }
+
+                    const string prefix = "out_time_us=";
+                    if (line.StartsWith(prefix, StringComparison.Ordinal) &&
+                        long.TryParse(
+                            line.AsSpan(prefix.Length),
+                            NumberStyles.Integer,
+                            CultureInfo.InvariantCulture,
+                            out var value) &&
+                        value > 0)
+                    {
+                        lastOutTimeMicroseconds = value;
+                    }
+                }
+
                 await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                TryKill(process);
+                throw;
             }
             catch (OperationCanceledException)
             {
                 TryKill(process);
-                _ = await stderrTask.ConfigureAwait(false);
-                return null;
+                try
+                {
+                    await process.WaitForExitAsync(CancellationToken.None)
+                        .WaitAsync(TimeSpan.FromSeconds(2))
+                        .ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+
+                _log?.Invoke($"统计录制分片时长超时（{Path.GetFileName(path)}，上限 {timeout.TotalSeconds:0.#}s），已终止探测。");
+                return (null, false);
             }
 
             _ = await stderrTask.ConfigureAwait(false);
             return lastOutTimeMicroseconds > 0
-                ? TimeSpan.FromTicks(lastOutTimeMicroseconds * 10)
-                : null;
+                ? (TimeSpan.FromTicks(lastOutTimeMicroseconds * 10), process.ExitCode == 0)
+                : (null, false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log?.Invoke($"统计录制分片时长失败（{Path.GetFileName(path)}）：{ex.Message}");
-            return null;
+            return (null, false);
         }
     }
 

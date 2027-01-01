@@ -204,9 +204,9 @@ public sealed class YouTubeDanmakuClient : IDanmakuClient
         var result = await RunYtDlpJsonAsync(runner, cookie, ct).ConfigureAwait(false);
         var effectiveCookie = cookie;
 
-        if (result.ExitCode != 0 && effectiveCookie is not null)
+        if (result.ExitCode != 0 && effectiveCookie is not null && !YouTubeProvider.IsOffline(result.StandardError))
         {
-            // 登录 Cookie 过期导致 yt-dlp 解析失败时，降级匿名重试一次。
+            // 登录 Cookie 过期导致 yt-dlp 解析失败时，降级匿名重试一次（明确未开播时不重复拉起子进程）。
             var anonymousResult = await RunYtDlpJsonAsync(runner, cookie: null, ct).ConfigureAwait(false);
             if (anonymousResult.ExitCode == 0)
             {

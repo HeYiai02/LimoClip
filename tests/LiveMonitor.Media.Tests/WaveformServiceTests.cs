@@ -116,6 +116,44 @@ public sealed class WaveformServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Builds_danmaku_density_with_segment_offset_map_and_drops_skipped_gap_items()
+    {
+        if (FfmpegPath is null)
+        {
+            return;
+        }
+
+        // 合并后视频 2s（第一段 0~1s，中间 1~2s 分片损坏被跳过，第三段 2~3s 前移到 1~2s）。
+        var video = GenerateVideo("mapped-density.mp4", withAudio: true, seconds: 2);
+        var offsetMap = SegmentOffsetMap.Create(
+            new[]
+            {
+                new RecordedSegment("p1.mkv", TimeSpan.FromSeconds(1), null, TimeSpan.Zero),
+                new RecordedSegment("p3.mkv", TimeSpan.FromSeconds(1), null, TimeSpan.FromSeconds(2)),
+            },
+            new[] { TimeSpan.Zero, TimeSpan.Zero });
+        SegmentOffsetMapFile.Write(video, offsetMap);
+
+        var densityJsonl = Path.Combine(_workDir, "mapped-density.jsonl");
+        await File.WriteAllLinesAsync(densityJsonl, new[]
+        {
+            "{\"type\":\"meta\",\"version\":1}",
+            "{\"type\":\"dm\",\"offsetMs\":500,\"uname\":\"a\",\"text\":\"seg1\"}",
+            "{\"type\":\"dm\",\"offsetMs\":1500,\"uname\":\"b\",\"text\":\"gap1\"}",
+            "{\"type\":\"dm\",\"offsetMs\":1600,\"uname\":\"c\",\"text\":\"gap2\"}",
+            "{\"type\":\"dm\",\"offsetMs\":2500,\"uname\":\"d\",\"text\":\"seg3\"}",
+        });
+
+        var waveform = await new WaveformService(FfmpegPath, _cacheDir)
+            .GetWaveformAsync(video, TimeSpan.FromSeconds(2), densityJsonl, bucketCount: 20);
+
+        Assert.Equal(1, waveform.MaxDanmakuPerBucket);
+        Assert.Equal(1.0f, waveform.DanmakuDensity[5]);  // 500ms → 第 5 桶
+        Assert.Equal(1.0f, waveform.DanmakuDensity[15]); // 2500ms 映射为 1500ms → 第 15 桶
+        Assert.Equal(2.0f, waveform.DanmakuDensity.Sum());
+    }
+
+    [Fact]
     public async Task Missing_danmaku_file_yields_zero_density()
     {
         if (FfmpegPath is null)

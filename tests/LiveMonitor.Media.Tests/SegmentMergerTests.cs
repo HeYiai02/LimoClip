@@ -540,6 +540,79 @@ public sealed class SegmentMergerTests : IAsyncLifetime
         Assert.False(File.Exists(outputPath + ".merging.tmp"));
     }
 
+    [Fact]
+    public async Task MergeAsync_WhenDurationProbeHangsOnStdout_TimesOutWithoutDeadlocking()
+    {
+        var directory = Path.Combine(_directory, "probe-hang");
+        Directory.CreateDirectory(directory);
+        var partPath = Path.Combine(directory, "part-000.mkv");
+        await File.WriteAllBytesAsync(partPath, new byte[] { 0x10, 0x20, 0x30, 0x40 });
+
+        var fakeFfmpeg = Path.Combine(directory, "hang-ffmpeg.cmd");
+        var script = string.Join(
+            "\r\n",
+            "@echo off",
+            "ping -n 10 127.0.0.1 >nul",
+            "exit /b 0");
+        await File.WriteAllTextAsync(fakeFfmpeg, script);
+
+        var merger = new FfmpegSegmentMerger(fakeFfmpeg)
+        {
+            MeasureTimeoutOverride = TimeSpan.FromMilliseconds(250),
+        };
+        var outputPath = Path.Combine(directory, "merged.mkv");
+
+        var result = await merger.MergeAsync(
+            outputPath,
+            new[] { new RecordedSegment(partPath, TimeSpan.Zero, null) })
+            .WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.False(result.Merged);
+        Assert.Equal("分片均无法解析，已保留原文件。", result.ErrorMessage);
+        Assert.True(File.Exists(partPath));
+    }
+
+    [Fact]
+    public async Task MergeAsync_SingleSegment_WhenProbeExitsNonZeroAfterPartialFrames_RemuxesInsteadOfRawMove()
+    {
+        var directory = Path.Combine(_directory, "single-dirty-tail");
+        Directory.CreateDirectory(directory);
+        var partPath = Path.Combine(directory, "part-000.mkv");
+        await File.WriteAllBytesAsync(partPath, "corrupted-tail-bytes"u8.ToArray());
+
+        var concatCalled = Path.Combine(directory, "concat-called.txt");
+        var fakeFfmpeg = Path.Combine(directory, "dirty-ffmpeg.cmd");
+        // 测时长阶段报出 1 秒可读帧但以 exit 1 退出（尾部截断）；随后应强制走 concat 重封装而非直接 File.Move。
+        var script = string.Join(
+            "\r\n",
+            "@echo off",
+            "setlocal enabledelayedexpansion",
+            "set \"ARGS=%*\"",
+            "set \"LAST=\"",
+            "for %%A in (%*) do set \"LAST=%%~A\"",
+            "echo !ARGS! | findstr /C:\"-progress\" >nul",
+            "if !errorlevel! equ 0 (",
+            "  echo out_time_us=1000000",
+            "  exit /b 1",
+            ")",
+            $"echo remuxed>\"{concatCalled}\"",
+            "echo clean-remuxed-video>\"!LAST!\"",
+            "exit /b 0");
+        await File.WriteAllTextAsync(fakeFfmpeg, script);
+
+        var merger = new FfmpegSegmentMerger(fakeFfmpeg);
+        var outputPath = Path.Combine(directory, "merged.mkv");
+
+        var result = await merger.MergeAsync(
+            outputPath,
+            new[] { new RecordedSegment(partPath, TimeSpan.Zero, null) });
+
+        Assert.True(result.Merged, result.ErrorMessage);
+        Assert.True(File.Exists(concatCalled), "探测非零退出的残缺单分片必须经过 ffmpeg 重封装而非直接 File.Move。");
+        Assert.True(File.Exists(outputPath));
+        Assert.False(File.Exists(partPath));
+    }
+
     private async Task CreateTestVideoAsync(string path)
     {
         var exitCode = await RunFfmpegAsync(

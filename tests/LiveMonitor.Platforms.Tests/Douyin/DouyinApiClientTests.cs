@@ -206,4 +206,11 @@ public sealed class DouyinApiClientTests
         Assert.StartsWith("ttwid=fresh-ttwid-", fallbackCookie, StringComparison.Ordinal);
         Assert.All(snapshot.Qualities, q => Assert.Equal(fallbackCookie, q.RequiredHeaders["Cookie"]));
     }
+
+    [Fact]
+    public void CreateDefaultHttpHandler_DisablesAutomaticCookieContainer()
+    {
+        using var handler = DouyinApiClient.CreateDefaultHttpHandler();
+        Assert.False(handler.UseCookies, "必须禁用自动 CookieContainer，避免旧 Set-Cookie ttwid 干扰匿名降级刷新。");
+    }
 }

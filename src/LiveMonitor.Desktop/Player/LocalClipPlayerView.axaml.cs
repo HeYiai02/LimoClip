@@ -265,6 +265,7 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         {
             var context = EnsureContext();
             context.SetPropertyFlag("pause", true);
+            load.MarkDispatched();
             context.Command("loadfile", filePath, "replace");
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -316,6 +317,11 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            if (load.IsCurrent && Volatile.Read(ref _disposed) == 0 && IsLoaded)
+            {
+                _positionTimer.Start();
+            }
+
             throw;
         }
         catch (OperationCanceledException)
@@ -349,6 +355,7 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
             throw new OperationCanceledException();
         }
 
+        _positionTimer.Stop();
         _filePath = filePath;
         _duration = TimeSpan.Zero;
         _position = TimeSpan.Zero;
@@ -367,8 +374,14 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
                 await Video.WaitForRenderAsync(renderCts.Token);
             }
 
+            if (Volatile.Read(ref _disposed) != 0 || !load.IsCurrent || !ReferenceEquals(context, _context))
+            {
+                return;
+            }
+
             // 起播即暂停，加载后停在首帧，等用户在剪辑台点播放。
             context.SetPropertyFlag("pause", true);
+            load.MarkDispatched();
             context.Command("loadfile", filePath, "replace");
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -377,6 +390,10 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
                 () => load.TryFail(new TimeoutException(load.TimeoutMessage)));
 
             await load.Task.ConfigureAwait(true);
+            if (Volatile.Read(ref _disposed) != 0 || !load.IsCurrent)
+            {
+                return;
+            }
 
             ApplySpeed();
             _duration = ReadDuration();
@@ -390,7 +407,11 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            SetState(ClipPlayerState.Empty, ClipPlaybackStateLogic.CancelledDetail);
+            if (load.IsCurrent && Volatile.Read(ref _disposed) == 0)
+            {
+                SetState(ClipPlayerState.Empty, ClipPlaybackStateLogic.CancelledDetail);
+            }
+
             throw;
         }
         catch (OperationCanceledException)
@@ -436,6 +457,11 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
         }
 
         SetState(ClipPlayerState.Playing, null);
+
+        if (!_positionTimer.IsEnabled)
+        {
+            _positionTimer.Start();
+        }
 
         // 暂停期间弹幕层也要同步解冻。
         DanmakuLayer.IsPaused = false;
@@ -764,13 +790,13 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
     {
         Dispatcher.UIThread.Post(() =>
         {
-            if (_disposed != 0)
+            if (_disposed != 0 || !ReferenceEquals(sender, _context))
             {
                 return;
             }
 
             var duration = ReadDuration();
-            if (_loads.Pending is { } load && load.TryComplete())
+            if (_loads.PendingDispatched is { } load && load.TryComplete())
             {
                 _duration = duration;
             }
@@ -796,16 +822,21 @@ public partial class LocalClipPlayerView : Avalonia.Controls.UserControl, IDispo
 
         Dispatcher.UIThread.Post(() =>
         {
-            if (_disposed != 0)
+            if (_disposed != 0 || !ReferenceEquals(sender, _context))
             {
                 return;
             }
 
-            var isLoading = _state == ClipPlayerState.Loading;
-            var action = ClipPlaybackStateLogic.ClassifyEnd(reason, IsLoaded, isLoading);
+            if (_loads.Pending is { IsDispatched: false })
+            {
+                return;
+            }
+
+            var hasPendingLoad = _loads.PendingDispatched is not null;
+            var action = ClipPlaybackStateLogic.ClassifyEnd(reason, IsLoaded, hasPendingLoad, _isLive);
             if (action == ClipEndAction.FailWhileLoading)
             {
-                _loads.Pending?.TryFail(
+                _loads.PendingDispatched?.TryFail(
                     new InvalidOperationException(ClipPlaybackStateLogic.BuildPlaybackFailedMessage(error)));
                 return;
             }

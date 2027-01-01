@@ -184,7 +184,7 @@ internal sealed class LiveSessionCoordinator : IDisposable
         }
 
         var host = _completionHost ?? throw new InvalidOperationException("未配置 live 会话结束宿主。");
-        if (!_session.IsActive || host.CurrentSessionId != session.Id)
+        if ((!_session.IsActive && !host.IsAwaitingSegmentedCompletion) || host.CurrentSessionId != session.Id)
         {
             return;
         }

@@ -196,17 +196,17 @@ public sealed partial class ClipExportViewModel : ObservableObject, IDisposable
     private async Task ExportAsync()
     {
         var videoPath = _host.CurrentVideoPath;
-        if (!CanExport || videoPath is null)
+        // 边录边剪且安全缓冲尚未成型（已录不足 5 秒）：优先提示安全缓冲生成中，避免误报缺少入出点。
+        var safeClipDuration = _host.SafeClipDuration;
+        if (_host.HasVideo && _host.IsLiveSession && safeClipDuration <= TimeSpan.Zero)
         {
-            _host.SetStatusText(ClipExportStatusText.MissingInputs);
+            _host.SetStatusText(ClipExportStatusText.SafetyBufferBuilding);
             return;
         }
 
-        // 边录边剪且安全缓冲尚未成型（已录不足 5 秒）：此时导出可能读到半截写入的数据。
-        var safeClipDuration = _host.SafeClipDuration;
-        if (_host.IsLiveSession && safeClipDuration <= TimeSpan.Zero)
+        if (!CanExport || videoPath is null)
         {
-            _host.SetStatusText(ClipExportStatusText.SafetyBufferBuilding);
+            _host.SetStatusText(ClipExportStatusText.MissingInputs);
             return;
         }
 

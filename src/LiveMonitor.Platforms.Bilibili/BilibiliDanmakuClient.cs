@@ -287,6 +287,7 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
         {
             _cookieAuthenticated = false;
             _authenticatedUid = 0;
+            _wbiMixinKeyExpiresAt = DateTimeOffset.MinValue;
         }
     }
 
@@ -617,7 +618,18 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
             }
         }
 
-        using var document = await GetJsonAsync(WbiNavUrl, _cookie, ct).ConfigureAwait(false);
+        JsonDocument document;
+        try
+        {
+            document = await GetJsonAsync(WbiNavUrl, _cookie, ct).ConfigureAwait(false);
+        }
+        catch (HttpRequestException) when (_cookie is not null && !ct.IsCancellationRequested)
+        {
+            document = await GetJsonAsync(WbiNavUrl, cookie: null, ct).ConfigureAwait(false);
+        }
+
+        using (document)
+        {
         var root = document.RootElement;
         if (!root.TryGetProperty("data", out var data)
             || data.ValueKind != JsonValueKind.Object
@@ -669,6 +681,7 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
         }
 
         return new NavSessionInfo(mixinKey, isAuthenticated, resolvedUid);
+        }
     }
 
     /// <summary>解析设备指纹 buvid3；未登录或过期降级游客态时走 spi 匿名拉取。</summary>
@@ -732,7 +745,9 @@ public sealed class BilibiliDanmakuClient : IDanmakuClient
         if (!response.IsSuccessStatusCode)
         {
             throw new HttpRequestException(
-                $"B 站接口 HTTP {(int)response.StatusCode}：{PlatformDefaults.TrimForError(body)}");
+                $"B 站接口 HTTP {(int)response.StatusCode}：{PlatformDefaults.TrimForError(body)}",
+                inner: null,
+                response.StatusCode);
         }
 
         try

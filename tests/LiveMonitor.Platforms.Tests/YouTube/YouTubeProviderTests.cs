@@ -117,6 +117,25 @@ public sealed class YouTubeProviderTests
     }
 
     [Fact]
+    public async Task GetRoomStatusAsync_ExpiredCookieCausesYtDlpError_FallsBackToAnonymous()
+    {
+        var cookiesSeen = new List<string?>();
+        var runner = new CookieAwareRunner((url, cookie) =>
+        {
+            cookiesSeen.Add(cookie);
+            return cookie is not null
+                ? new YtDlpResult(1, string.Empty, "ERROR: [youtube] Sign in to confirm your account")
+                : new YtDlpResult(0, LiveJson, string.Empty);
+        });
+        var provider = new YouTubeProvider(runner);
+
+        var status = await provider.GetRoomStatusAsync(VideoId, "SID=expired");
+
+        Assert.True(status.IsLive);
+        Assert.Equal(new string?[] { "SID=expired", null }, cookiesSeen);
+    }
+
+    [Fact]
     public async Task GetRoomStatusAsync_LiveWithoutFormats_Throws()
     {
         const string noFormats = """{ "id": "dQw4w9WgXcQ", "title": "Live", "uploader": "Channel", "is_live": true }""";
@@ -161,5 +180,11 @@ public sealed class YouTubeProviderTests
             LastCookie = cookie;
             return Task.FromResult(_response(url));
         }
+    }
+
+    private sealed class CookieAwareRunner(Func<string, string?, YtDlpResult> handler) : IYtDlpRunner
+    {
+        public Task<YtDlpResult> RunJsonAsync(string url, string? cookie, CancellationToken ct = default)
+            => Task.FromResult(handler(url, cookie));
     }
 }

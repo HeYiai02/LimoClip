@@ -11,6 +11,9 @@ internal interface ILiveSessionCompletionHost
     /// <summary>视图模型是否已释放；已释放时协调器应立即中止后续步骤。</summary>
     bool IsDisposed { get; }
 
+    /// <summary>边录边剪是否因进入多分段而临时停止同步、正在等待整场录制合并完成。</summary>
+    bool IsAwaitingSegmentedCompletion => false;
+
     /// <summary>当前 live 场次 Id；与上报场次不一致时忽略结束通知。</summary>
     Guid? CurrentSessionId { get; }
 

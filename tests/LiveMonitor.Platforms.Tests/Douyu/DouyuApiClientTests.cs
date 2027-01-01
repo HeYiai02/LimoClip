@@ -201,4 +201,28 @@ public sealed class DouyuApiClientTests
         Assert.True(playRequests[0].Headers.Contains("Cookie"));
         Assert.False(playRequests[1].Headers.Contains("Cookie"));
     }
+
+    [Fact]
+    public async Task GetRoomAsync_WithExpiredCookieBetardRejected_FallsBackToAnonymous()
+    {
+        const string expiredCookie = "dy_auth=expired; acf_uid=42";
+        var handler = new TestHttpMessageHandler(request =>
+        {
+            if (request.Headers.Contains("Cookie"))
+            {
+                return new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden);
+            }
+
+            return request.RequestUri!.AbsolutePath.Contains("betard", StringComparison.Ordinal)
+                ? DouyuTestData.JsonResponse(DouyuTestData.BetardJson(true))
+                : DouyuTestData.JsonResponse(DouyuTestData.StreamJson());
+        });
+
+        using var client = CreateClient(handler);
+        var snapshot = await client.GetRoomAsync("9999", expiredCookie);
+
+        Assert.True(snapshot.IsLive);
+        var quality = Assert.Single(snapshot.Qualities);
+        Assert.False(quality.RequiredHeaders.ContainsKey("Cookie"));
+    }
 }

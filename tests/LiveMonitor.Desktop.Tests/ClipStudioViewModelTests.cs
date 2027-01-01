@@ -1412,6 +1412,168 @@ public sealed class ClipStudioViewModelTests
         }
     }
 
+    [Fact]
+    public async Task LiveSession_EnterWithinFirstFiveSeconds_ClampsSelectionToZeroAndAutoExpandsWhenSafe()
+    {
+        var tempDirectory = CreateTempDirectory();
+        try
+        {
+            var partPath = Path.Combine(tempDirectory, "live-early.part001.mkv");
+            await File.WriteAllBytesAsync(partPath, Array.Empty<byte>());
+
+            var session = CreateLiveSession(partPath, out var liveInfo);
+            // 真实前 5 秒窗口：已写入 3.0s，SafeClipDuration 仍为 0。
+            var monitor = new FakeLiveRecordingMonitor
+            {
+                Live = liveInfo with { RecordedDuration = TimeSpan.FromSeconds(3.0) },
+            };
+            var viewModel = CreateViewModel(FfmpegPathOrFallback(), live: monitor);
+            try
+            {
+                await viewModel.OpenSessionAsync(session);
+                Assert.True(viewModel.IsLiveSession);
+                Assert.Equal(TimeSpan.Zero, viewModel.SafeClipDuration);
+                Assert.Equal(TimeSpan.Zero, viewModel.InPoint);
+                Assert.Equal(TimeSpan.Zero, viewModel.OutPoint);
+
+                // 录制推进到 12s（SafeClipDuration = 7s），首次跨入安全区后应自动展开为 [0, 7s]。
+                monitor.Live = liveInfo with { RecordedDuration = TimeSpan.FromSeconds(12.0) };
+                await viewModel.SyncLiveProgressCommand.ExecuteAsync(null);
+
+                Assert.Equal(TimeSpan.FromSeconds(7), viewModel.SafeClipDuration);
+                Assert.Equal(TimeSpan.Zero, viewModel.InPoint);
+                Assert.Equal(TimeSpan.FromSeconds(7), viewModel.OutPoint);
+            }
+            finally
+            {
+                viewModel.Dispose();
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDirectory);
+        }
+    }
+
+    [Fact]
+    public async Task LiveSession_SyncHighlights_PreservesExistingCardAsrResultAndClampsHighlightAsrToSafeDuration()
+    {
+        var tempDirectory = CreateTempDirectory();
+        try
+        {
+            var partPath = Path.Combine(tempDirectory, "live-asr.part001.mkv");
+            await File.WriteAllBytesAsync(partPath, Array.Empty<byte>());
+
+            var session = CreateLiveSession(partPath, out var liveInfo);
+            var monitor = new FakeLiveRecordingMonitor
+            {
+                Live = liveInfo with { RecordedDuration = TimeSpan.FromSeconds(25) }, // SafeClipDuration = 20s
+            };
+            var highlightEvent = new HighlightEvent(PlatformType.Bilibili, "room-1", DateTimeOffset.UtcNow, 18.0, 3.0, "弹幕突增")
+            {
+                RecordingSessionId = session.Id,
+                RecordingOffsetMs = 15_000, // 15s + 20s tail = 35s，应被钳制到 SafeClipDuration=20s 而非 LiveRecordedDuration=25s
+            };
+            var highlights = new FakeHighlightEventRepository { Events = { highlightEvent } };
+            var asr = new FakeAsrProvider
+            {
+                Handler = (_, start, end) => Task.FromResult(new AsrTranscriptResult(
+                    start,
+                    end,
+                    "高能识别文本",
+                    new[] { new AsrTranscriptSegment(TimeSpan.Zero, end - start, "高能识别文本") },
+                    "fake",
+                    DateTimeOffset.UtcNow)),
+            };
+            var viewModel = CreateViewModel(FfmpegPathOrFallback(), highlights: highlights, asr: asr, live: monitor);
+            try
+            {
+                await viewModel.OpenSessionAsync(session);
+                var card = Assert.Single(viewModel.Highlights);
+                card.IsSelected = true;
+
+                await viewModel.Asr.TranscribeHighlightCommand.ExecuteAsync(card);
+                Assert.True(card.HasAsrResult);
+                Assert.Equal("高能识别文本", card.AsrResult!.FullText);
+                var asrCall = Assert.Single(asr.Calls);
+                Assert.Equal(TimeSpan.FromSeconds(20), asrCall.End);
+
+                // 模拟 10 秒同步刷新高能列表：已有卡片的 ASR 结果与选中态不得被清空。
+                monitor.Live = liveInfo with { RecordedDuration = TimeSpan.FromSeconds(35) };
+                await viewModel.SyncLiveProgressCommand.ExecuteAsync(null);
+
+                var syncedCard = Assert.Single(viewModel.Highlights);
+                Assert.True(syncedCard.HasAsrResult, "边录边剪同步后高能卡片已完成的 ASR 结果不得丢失。");
+                Assert.Equal("高能识别文本", syncedCard.AsrResult!.FullText);
+                Assert.True(syncedCard.IsSelected);
+            }
+            finally
+            {
+                viewModel.Dispose();
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDirectory);
+        }
+    }
+
+    [Fact]
+    public async Task LiveSession_AfterSegmentedStop_SwitchesToFinalMergedVideoWhenRecordingCompletes()
+    {
+        if (!FfmpegLocator.TryLocate(out var ffmpegPath))
+        {
+            return;
+        }
+
+        var tempDirectory = CreateTempDirectory();
+        try
+        {
+            var finalVideoPath = Path.Combine(tempDirectory, "merged-final.mp4");
+            GenerateVideo(ffmpegPath, finalVideoPath);
+            var partPath = Path.Combine(tempDirectory, "seg.part001.mkv");
+            await File.WriteAllBytesAsync(partPath, Array.Empty<byte>());
+
+            var session = CreateLiveSession(partPath, out var liveInfo);
+            var monitor = new FakeLiveRecordingMonitor { Live = liveInfo };
+            var sessions = new FakeRecordingSessionRepository
+            {
+                Session = session,
+                Recent = new[] { session },
+            };
+            var viewModel = CreateViewModel(ffmpegPath, live: monitor, sessions: sessions);
+            try
+            {
+                await viewModel.InitializeAsync();
+                await viewModel.OpenSessionAsync(session);
+                Assert.True(viewModel.IsLiveSession);
+
+                // 录制进入第 2 分段：边录边剪自动停止同步，退出 live 态，但当前仍停留在 .part001.mkv。
+                monitor.Live = liveInfo with { PartNumber = 2 };
+                await viewModel.SyncLiveProgressCommand.ExecuteAsync(null);
+                Assert.False(viewModel.IsLiveSession);
+                Assert.Equal(partPath, viewModel.CurrentVideoPath);
+
+                // 随后整场录制结束并合并出完整成片：应自动切到完整录像而非忽略完成通知。
+                session.VideoFilePath = finalVideoPath;
+                session.Status = RecordingStatus.Completed;
+                monitor.Live = null;
+
+                await viewModel.OnLiveSessionCompletedAsync(session);
+
+                Assert.Equal(finalVideoPath, viewModel.CurrentVideoPath);
+            }
+            finally
+            {
+                viewModel.Dispose();
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDirectory);
+        }
+    }
+
     private static async Task<bool> WaitForAsync(Func<bool> condition, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;

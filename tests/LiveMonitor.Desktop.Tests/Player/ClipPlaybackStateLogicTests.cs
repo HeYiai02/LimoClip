@@ -181,4 +181,30 @@ public sealed class ClipPlaybackStateLogicTests
     {
         Assert.Equal(expected, ClipPlaybackStateLogic.ForceSeekableOptionValue(isLive));
     }
+
+    [Fact]
+    public void ClassifyEnd_ErrorWhileReloadPendingOnLoadedPlayer_ReturnsFailWhileLoading()
+    {
+        // ReloadAtPositionAsync 期间 _state 仍为 Playing/Paused（isLoaded=true），但存在挂起重载（hasPendingLoad=true）：
+        // 必须返回 FailWhileLoading 立即唤醒 load.Task，否则重载会白等 20 秒超时。
+        var action = ClipPlaybackStateLogic.ClassifyEnd(
+            ClipEndReason.Error,
+            isLoaded: true,
+            hasPendingLoad: true,
+            isLive: true);
+
+        Assert.Equal(ClipEndAction.FailWhileLoading, action);
+    }
+
+    [Fact]
+    public void ClassifyEnd_EofDuringLiveSession_IgnoresPrematureCompletion()
+    {
+        var action = ClipPlaybackStateLogic.ClassifyEnd(
+            ClipEndReason.Eof,
+            isLoaded: true,
+            hasPendingLoad: false,
+            isLive: true);
+
+        Assert.Equal(ClipEndAction.Ignore, action);
+    }
 }

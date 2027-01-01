@@ -49,12 +49,7 @@ public sealed class DouyinApiClient : IDisposable
     {
         if (httpClient is null)
         {
-            var handler = new SocketsHttpHandler
-            {
-                AutomaticDecompression = DecompressionMethods.All,
-                AllowAutoRedirect = true,
-            };
-            _httpClient = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
+            _httpClient = new HttpClient(CreateDefaultHttpHandler()) { Timeout = TimeSpan.FromSeconds(20) };
             _ownsHttpClient = true;
         }
         else
@@ -63,6 +58,15 @@ public sealed class DouyinApiClient : IDisposable
             _ownsHttpClient = false;
         }
     }
+
+    internal static SocketsHttpHandler CreateDefaultHttpHandler() => new()
+    {
+        AutomaticDecompression = DecompressionMethods.All,
+        AllowAutoRedirect = true,
+        // 禁用隐式 CookieContainer：所有请求均通过显式 Cookie 请求头传入 ttwid 与登录态，
+        // 防止失败请求写入的旧 Set-Cookie ttwid 干扰过期 Cookie 回退时的匿名 ttwid 刷新。
+        UseCookies = false,
+    };
 
     /// <summary>获取网页匿名 ttwid（抖音接口必需），带进程内缓存。</summary>
     public async Task<string> GetTtwidAsync(CancellationToken ct = default)

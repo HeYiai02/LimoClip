@@ -2,13 +2,13 @@
 .SYNOPSIS
     一键构建并打包 LimoClip Windows x64 自包含免环境绿色版 Release ZIP。
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Version v0.5.0-beta.1
+    powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Version v0.8.0
 #>
 
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [string]$Version = "v0.5.0-beta.1",
+    [string]$Version = "v0.8.0",
 
     [Parameter(Mandatory = $false)]
     [string]$Configuration = "Release",
@@ -86,7 +86,7 @@ if (Test-Path $PublishDir) { Remove-Item $PublishDir -Recurse -Force }
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 New-Item -ItemType Directory -Path $PublishDir -Force | Out-Null
 
-$AssemblyVersion = $Version.TrimStart('v', 'V').Split('-')[0]
+$AssemblyVersion = ($Version -replace '^[vV]', '' -split '[-+]')[0]
 Invoke-Dotnet @(
     'publish', $DesktopProject,
     '-c', $Configuration,

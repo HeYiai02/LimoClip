@@ -30,7 +30,7 @@ LimoClip 是 Windows 桌面端的多平台直播**监控 + 录制 + 剪辑**工�
 | WebView 登录 | WebView2（临时用户目录，登录后采集 Cookie） |
 | 平台解析 | 各家 HTTP API + Jint（斗鱼签名、抖音 sign.js）；yt-dlp 作为 YouTube/Twitch 兜底 |
 | 插件签名 | Ed25519（BouncyCastle）+ SHA256 清单校验 |
-| 测试 | xUnit（5 套测试工程 + 1 个测试插件工程，当前共 3436 个用例） |
+| 测试 | xUnit（5 套测试工程 + 1 个测试插件工程，当前共 3459 个用例） |
 
 ### 平台支持矩阵
 
@@ -546,7 +546,7 @@ Program.Main
 - `MainWindowViewModel` 集成：`IsFreeformMode`/`FreeformDocument`/`WorkspaceTiles` 事件；`EnterFreeformMode`/`ToggleFreeformMode`/`ApplyFreeformPreset`/`UpdateFreeformDocument`；保存方案时自由布局写 v2 JSON（`SerializeCurrentLayout`），加载时自动识别并进入自由模式；`一键自适应排布` 自动退出自由模式。
 - 拖拽放入：左侧列表按下拖动（Avalonia 11.3 `DataTransfer` + `DataFormat<string>` 应用格式 `limoclip.room-id`，移动 >4px 才算拖拽；源端 `DataTransferItem.Create` + `DragDrop.DoDragDropAsync`）→ 画布 `DragOver` 实时显示落位框/HUD → 松手：已在画布则 `SetPlacement`，否则 `AddRoomToWorkspaceAsync` 后落到指针处（默认 0.42×0.42 居中并 clamp），并更新自由布局文档。
 - 移出窗格：自由布局删除文档 placement；Dock 宿主（自动适配 / 主副屏 / 自定义比例）统一走「整树重建」：先 `CaptureRoomStates` 保存状态、`DisposePlayers` 解绑并销毁旧播放器、`DetachLayoutTracking`，再按当前模式 `CreateAutoFit` / `CreateHeroAndSideColumn` / `CloneStructure + RemovePane` 生成新树并 `ApplyRebuiltLayoutAsync` 起播，最后 `LayoutStructureChanged` 驱动视图刷新；原因是直接 `RemovePane` 后原地替换 `Dock.Layout` 会让同一个 `MpvPlayerView` 同时被新旧两个 `ContentPresenter` 引用，下一次布局测量抛 `already has a visual parent` 导致白屏后闪退。画布模式同步 `SyncFreeformTiles`，不留空窗格。
-- 宿主切换：Dock 与画布互斥显示（`ShowDockWorkspace = !IsWorkspaceEmpty && !IsFreeformMode`）。播放器控件（`MpvPlayerView`）不能同时被两个 `ContentPresenter` 挂载，切换时先 `DetachWorkspacePlayers()`（停止、解绑并释放旧控件——`Stop` 不会停 mpv，必须显式 `Dispose`，否则切回后旧句柄继续出声形成双声）→ 切换宿主并等一轮布局 → `StartWorkspacePlayersAsync()` 重新创建并起播；Dock 在自由模式下保持 `Layout=null`。方案加载直接进入自由布局时同理由视图侧先切宿主：`LoadProfileAsync` 在翻转 `IsFreeformMode` 前通过 `PrepareFreeformHostAsync` 回调让视图拆 Dock、等旧窗格视图释放、解绑播放器并清空/显示画布（V0.7.6 修复切方案概率闪退）。
+- 宿主切换：Dock 与画布互斥显示（`ShowDockWorkspace = !IsWorkspaceEmpty && !IsFreeformMode && !IsFocused`）。播放器控件（`MpvPlayerView`）不能同时被两个 `ContentPresenter` 挂载，切换时先 `DetachWorkspacePlayers()`（停止、解绑并释放旧控件——`Stop` 不会停 mpv，必须显式 `Dispose`，否则切回后旧句柄继续出声形成双声）→ 切换宿主并等一轮布局 → `StartWorkspacePlayersAsync()` 重新创建并起播；Dock 在自由模式下保持 `Layout=null`。方案加载直接进入自由布局时同理由视图侧先切宿主：`LoadProfileAsync` 在翻转 `IsFreeformMode` 前通过 `PrepareFreeformHostAsync` 回调让视图拆 Dock、等旧窗格视图释放、解绑播放器并清空/显示画布（V0.7.6 修复切方案概率闪退）。
 - 顶栏：`自由布局`（开/关，显示当前模式提示）、`画中画预设`（未进入自由布局时先进入再应用）；状态栏显示「已进入/退出自由布局」「已应用自由布局预设」。方案中的自由布局结构与平铺布局共用 `LayoutProfile`，保存/重启后可恢复。
 
 ### 10.7 视图宿主边界（MainWindow.axaml.cs）
@@ -587,7 +587,7 @@ Program.Main
 | 插件 | `%LocalAppData%\LiveMonitor\plugins\{pluginId}\{version}\` |
 | WebView2 缓存 | `%LocalAppData%\LiveMonitor\`（临时目录，登录后清理） |
 | 抖音 sign.js 缓存 | `%LocalAppData%\LiveMonitor\cache\douyin\sign.js` |
-| 随包工具 | `tools/ffmpeg/ffmpeg.exe`、`tools/mpv/libmpv-2.dll`（由 `scripts/fetch-tools.ps1` 下载） |
+| 随包工具 | `tools/ffmpeg/ffmpeg.exe`、`tools/libmpv-2.dll`（由 `scripts/fetch-tools.ps1` 下载） |
 | yt-dlp | `%LocalAppData%\LimoClip\run\yt-dlp.exe`（可由 `CliUpdater` 更新） |
 | 日志 | `startup-error.log`、`startup-fallback.log`、`webview-login.log`（应用目录），`%TEMP%\livemonitor-mpv.log`（mpv） |
 
@@ -610,17 +610,17 @@ dotnet build LiveMonitor.sln --no-restore
 - 工程目标框架：`Data`、`Media`、`Desktop` 为 `net8.0-windows`，其余类库为 `net8.0`；测试工程对应同目标框架（`Data`/`Media`/`Desktop` 测试为 `net8.0-windows`，`Platforms`/`Danmaku` 测试为 `net8.0`）。
 - 需要 `tools/` 下的 ffmpeg/mpv 才能运行应用（`scripts/fetch-tools.ps1` 自动下载并校验）。
 
-### 13.2 测试（当前 3436 个用例）
+### 13.2 测试（当前 3459 个用例）
 
 | 测试工程 | 覆盖范围 | 用例数 |
 | --- | --- | --- |
 | `tests/LiveMonitor.Data.Tests` | 数据库/仓储/凭据（DPAPI）、清流请求头迁移 | 38 |
-| `tests/LiveMonitor.Platforms.Tests` | 六平台解析/API/弹幕协议（含过期 Cookie 自动降级匿名）、插件信任与热更新、镜像回退、自定义清流 Provider、斗鱼流接缝与 EOF/登录超时、抖音帧接缝与心跳断线通知、弹幕重连退避、B 站/Twitch/虎牙/斗鱼响应解析、插件版本比较与解析 | 902 |
+| `tests/LiveMonitor.Platforms.Tests` | 六平台解析/API/弹幕协议（含全平台拉流/弹幕过期 Cookie 自动降级匿名）、插件信任与热更新、镜像回退、自定义清流 Provider、斗鱼流接缝与 EOF/登录超时、抖音帧接缝与心跳断线通知、弹幕重连退避、B 站/Twitch/虎牙/斗鱼响应解析、插件版本比较与解析 | 909 |
 | `tests/LiveMonitor.Danmaku.Tests` | 过滤器、高能检测、会话管理、重连/释放竞态（含后台断连任务跟踪等待）、断线退避策略（`DanmakuReconnectPolicy`） | 126 |
-| `tests/LiveMonitor.Media.Tests` | 录制状态机与并发收尾、轮询器与会话工作器（含首帧锚定基准对齐、弹幕句柄退订与 `_jsonl` 原子关闭）、立即开播探测、分段合并与流内 PTS 兜底去重、分片预检与降级重试、合并失败后按分片重试合并、合并时间轴映射 sidecar（含 `TryMapOffset` 空档判定）、剪辑导出、波形、增量波形/增量弹幕读取、ASR 响应解析与按句拆分、FFmpeg 参数协议分支 | 315 |
-| `tests/LiveMonitor.Desktop.Tests` | ViewModel（主窗口/房间目录/布局方案/状态栏/高亮/录制中心/剪辑台与 ASR/导出/设置页）、Dock/自由画布布局与宿主切换防重入（`WorkspaceHostSwitchGuard`）、时间轴几何与选区规则、播放器管理器（`WorkspacePlayerManager` 并发起播路数下限、丢帧/自适应降档保护与 `ReloadLiveEdgeAsync`）、播放器代际加载周期（`PlayerLoadCycle`）、回放 seek/音量表/流选项映射、主窗口快捷键规则（`MainWindowShortcutLogic`）、全局静音按房间索引、窗格退订、边录边剪同步编排（`LiveSessionCoordinator`）、跳段弹幕过滤、焦点全屏渲染不变式与退出分级恢复策略（`FocusResumePolicy`/`FocusRenderInvariantTests`） | 2055 |
+| `tests/LiveMonitor.Media.Tests` | 录制状态机与并发收尾（含在途合并等待与启动门闩）、轮询器与会话工作器（含首帧锚定基准对齐、续段秒退防吞没、弹幕句柄退订与 `_jsonl` 原子关闭）、立即开播探测、分段合并（含探测管道超时、残缺单分片重封装与流内 PTS 兜底去重）、分片预检与降级重试、合并失败后按分片重试合并、合并时间轴映射 sidecar（含 `TryMapOffset` 空档判定与波形弹幕密度换算）、剪辑导出、波形、增量波形/增量弹幕读取、ASR 响应解析与按句拆分、FFmpeg 参数协议分支 | 322 |
+| `tests/LiveMonitor.Desktop.Tests` | ViewModel（主窗口/房间目录/布局方案/状态栏/高亮/录制中心/剪辑台与 ASR/导出/设置页）、Dock/自由画布布局与宿主切换防重入（`WorkspaceHostSwitchGuard`）、时间轴几何与选区规则、播放器管理器（`WorkspacePlayerManager` 并发起播在启路数下限、丢帧/自适应降档保护与 `ReloadLiveEdgeAsync`）、播放器代际加载与派发守卫（`PlayerLoadCycle`）、回放 seek/音量表/流选项映射、主窗口快捷键规则（`MainWindowShortcutLogic`）、全局静音与焦点全屏正交快照、窗格退订、边录边剪同步编排（`LiveSessionCoordinator`，含前 5s 安全上界与高能 ASR 保留）、跳段弹幕过滤、焦点全屏渲染不变式与退出分级追实时重入恢复（`FocusResumePolicy`/`FocusRenderInvariantTests`） | 2064 |
 
-合计 **3436** 个用例，五套全部通过（0 失败 0 跳过）。
+合计 **3459** 个用例，五套全部通过（0 失败 0 跳过）。
 
 人工冒烟按 `docs/qa-smoke-checklist.md` 的「按改动面」清单选择执行（PR 模板已内嵌勾选项）；UI 合成、GPU 负载与原生渲染行为无法 headless 覆盖，依赖该清单补充。
 
@@ -652,7 +652,6 @@ dotnet test tests\LiveMonitor.Desktop.Tests\bin\Debug\net8.0-windows\LiveMonitor
 - 虎牙：海外 IP 会被 CDN 限流（单连接更短甚至不可播）；国内网络下仍存在 CDN 单连接寿命短的问题（由 §9.1 分段录制解决）。
 - Twitch：`embed` 参数目前可避开流内插播广告，但 Twitch 可能变更策略；可在设置页配置去广告代理模板作为补充。原生通道依赖网络可达性，失败自动回退 yt-dlp。
 - YouTube：依赖 yt-dlp；YouTube 接口变动时需更新 yt-dlp（设置页提供检查/更新）。
-- 抖音：`sign.js` 为第三方 AGPL 脚本，不随安装包分发，需运行时获取；离线环境可手动放置并设置 `LIMOCLIP_DOUYIN_SIGN_JS`。
 - 抖音：`sign.js` 为第三方 AGPL 脚本，不随安装包分发，需运行时获取；离线环境可手动放置并设置 `LIMOCLIP_DOUYIN_SIGN_JS`。
 - 斗鱼：拉流地址为动态签名（Jint 执行平台下发 JS），签名逻辑变更时需要更新解析代码。
 - 自定义清流：URL 有效性与「能否出流」由目标 CDN 决定，添加时不做真实性探测；防盗链站点需自行填 Referer/UA。清流无弹幕、无自动开录（持续推流恒 live 会触发反复开录），需手动录制。

@@ -47,18 +47,20 @@ public sealed class YouTubeProvider : IPlatformProvider
         var normalizedCookie = PlatformDefaults.NormalizeCookie(cookie);
         var url = YouTubeUrlParser.BuildLiveUrl(normalizedRoomId);
 
-        YtDlpResult result;
-        try
+        var result = await RunYtDlpJsonAsync(url, normalizedCookie, ct).ConfigureAwait(false);
+
+        if (result.ExitCode != 0 && normalizedCookie is not null)
         {
-            result = await _runner.RunJsonAsync(url, normalizedCookie, ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            throw new InvalidOperationException($"调用 yt-dlp 解析 YouTube 直播 {normalizedRoomId} 失败：{ex.Message}", ex);
+            var initialStderr = PlatformDefaults.TrimForError(result.StandardError);
+            if (!IsOffline(initialStderr))
+            {
+                // 登录 Cookie 过期导致 yt-dlp 解析失败时，降级匿名重试一次。
+                var anonymousResult = await RunYtDlpJsonAsync(url, cookie: null, ct).ConfigureAwait(false);
+                if (anonymousResult.ExitCode == 0 || IsOffline(PlatformDefaults.TrimForError(anonymousResult.StandardError)))
+                {
+                    result = anonymousResult;
+                }
+            }
         }
 
         if (result.ExitCode != 0)
@@ -290,7 +292,23 @@ public sealed class YouTubeProvider : IPlatformProvider
             headers);
     }
 
-    private static bool IsOffline(string stderr)
+    private async Task<YtDlpResult> RunYtDlpJsonAsync(string url, string? cookie, CancellationToken ct)
+    {
+        try
+        {
+            return await _runner.RunJsonAsync(url, cookie, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException($"调用 yt-dlp 解析 YouTube 直播 {url} 失败：{ex.Message}", ex);
+        }
+    }
+
+    internal static bool IsOffline(string stderr)
     {
         if (string.IsNullOrWhiteSpace(stderr))
         {

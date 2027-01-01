@@ -86,6 +86,24 @@ public sealed class HuyaProviderTests
     }
 
     [Fact]
+    public async Task GetRoomStatusAsync_WithExpiredCookieFallback_OmitsExpiredCookieFromStreamHeaders()
+    {
+        using var api = new HuyaApiClient(HuyaTestData.CreateHttpClient(request =>
+            request.Headers.Contains("Cookie")
+                ? new HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized)
+                : HuyaTestData.Json(HuyaTestData.LiveJson)));
+        var provider = new HuyaProvider(api);
+
+        var status = await provider.GetRoomStatusAsync(
+            "660000",
+            "yyuid=expired; udb_passport=expired",
+            CancellationToken.None);
+
+        Assert.True(status.IsLive);
+        Assert.All(status.AvailableQualities, q => Assert.False(q.RequiredHeaders.ContainsKey("Cookie")));
+    }
+
+    [Fact]
     public async Task GetRoomStatusAsync_NumericRoomId_Works()
     {
         using var api = new HuyaApiClient(HuyaTestData.CreateHttpClient(_ => HuyaTestData.Json(HuyaTestData.LiveJson)));

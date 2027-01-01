@@ -7,7 +7,7 @@ public sealed class ClipSelectionLogicTests
 {
     [Theory]
     [InlineData(true, 8.0, 10.0, 8.0)]
-    [InlineData(true, 0.0, 10.0, 10.0)]
+    [InlineData(true, 0.0, 10.0, 0.0)]
     [InlineData(false, 8.0, 10.0, 10.0)]
     [InlineData(false, 0.0, 10.0, 10.0)]
     public void UpperBound_UsesSafeClipDurationOnlyInLiveSession(

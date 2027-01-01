@@ -76,7 +76,7 @@ public sealed class RecordingManager
     private readonly Dictionary<Guid, RecordingSessionWorker> _active = new();
     private readonly Dictionary<Guid, RetryState> _retries = new();
     private readonly HashSet<Guid> _suppressedRooms = new();
-    private readonly HashSet<Guid> _mergingSessions = new();
+    private readonly Dictionary<Guid, TaskCompletionSource> _mergingSessions = new();
     private readonly HashSet<Guid> _deletingSessions = new();
     private readonly SemaphoreSlim _startGate = new(1, 1);
 
@@ -215,6 +215,8 @@ public sealed class RecordingManager
             throw new InvalidOperationException("录制引擎尚未初始化，请先调用 InitializeAsync。");
         }
 
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
         lock (_gate)
         {
             _suppressedRooms.Remove(room.Id);
@@ -252,7 +254,13 @@ public sealed class RecordingManager
         }
         finally
         {
-            _startGate.Release();
+            try
+            {
+                _startGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         await SuppressAutoRestartAsync(worker.Room).ConfigureAwait(false);
@@ -315,6 +323,8 @@ public sealed class RecordingManager
         {
             throw new InvalidOperationException("录制引擎尚未初始化，请先调用 InitializeAsync。");
         }
+
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         await _poller.PollOnceAsync(ct).ConfigureAwait(false);
     }
@@ -427,6 +437,8 @@ public sealed class RecordingManager
     /// </summary>
     public async Task DeleteSessionAsync(Guid sessionId, CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
         lock (_gate)
         {
             if (_active.Values.Any(worker => worker.Session.Id == sessionId))
@@ -434,7 +446,7 @@ public sealed class RecordingManager
                 throw new InvalidOperationException("该录制会话仍在进行中，请先停止录制再删除记录。");
             }
 
-            if (_mergingSessions.Contains(sessionId))
+            if (_mergingSessions.ContainsKey(sessionId))
             {
                 throw new InvalidOperationException("该录制会话正在合并中，请等待合并完成后再删除记录。");
             }
@@ -543,20 +555,41 @@ public sealed class RecordingManager
         }
 
         List<RecordingSessionWorker> workers;
-        lock (_gate)
+        List<Task> pendingMerges;
+        await _startGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            workers = _active.Values.ToList();
-        }
+            lock (_gate)
+            {
+                workers = _active.Values.ToList();
+                pendingMerges = _mergingSessions.Values.Select(static tcs => tcs.Task).ToList();
+            }
 
-        // 先统一置位停止意图，再并行优雅停录与分片收尾：避免多路串行停录击穿 AppServices 的 5 秒关闭预算。
-        foreach (var worker in workers)
+            // 先统一置位停止意图，再并行优雅停录与分片收尾：避免多路串行停录击穿 AppServices 的 5 秒关闭预算。
+            foreach (var worker in workers)
+            {
+                worker.StopRequested = true;
+            }
+        }
+        finally
         {
-            worker.StopRequested = true;
+            try
+            {
+                _startGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         if (workers.Count > 0)
         {
             await Task.WhenAll(workers.Select(StopAndFinalizeWorkerAsync)).ConfigureAwait(false);
+        }
+
+        if (pendingMerges.Count > 0)
+        {
+            await Task.WhenAll(pendingMerges).ConfigureAwait(false);
         }
 
         if (_danmaku is not null && ReferenceEquals(_danmaku.HighlightEventEnricher, HighlightTracker))
@@ -702,6 +735,8 @@ public sealed class RecordingManager
         await _startGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
             if (IsRecording(room.Id))
             {
                 throw new InvalidOperationException($"直播间「{FormatRoomDisplayName(room)}」正在录制中。");
@@ -799,7 +834,13 @@ public sealed class RecordingManager
         }
         finally
         {
-            _startGate.Release();
+            try
+            {
+                _startGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 
@@ -949,7 +990,13 @@ public sealed class RecordingManager
     {
         lock (_gate)
         {
-            return _retries.ContainsKey(liveRoomId) && !_suppressedRooms.Contains(liveRoomId);
+            if (_suppressedRooms.Contains(liveRoomId))
+            {
+                _retries.Remove(liveRoomId);
+                return false;
+            }
+
+            return _retries.ContainsKey(liveRoomId);
         }
     }
 
@@ -1154,6 +1201,7 @@ public sealed class RecordingManager
             return new SegmentMergeResult(false, 0, "录制引擎已释放。", TimeSpan.Zero);
         }
 
+        TaskCompletionSource mergeCompletion;
         lock (_gate)
         {
             if (_active.Values.Any(worker => worker.Session.Id == sessionId))
@@ -1166,10 +1214,13 @@ public sealed class RecordingManager
                 return new SegmentMergeResult(false, 0, "该录制会话正在删除中，无法重试合并。", TimeSpan.Zero);
             }
 
-            if (!_mergingSessions.Add(sessionId))
+            if (_mergingSessions.ContainsKey(sessionId))
             {
                 return new SegmentMergeResult(false, 0, "该录制会话正在合并中，请勿重复操作。", TimeSpan.Zero);
             }
+
+            mergeCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _mergingSessions[sessionId] = mergeCompletion;
         }
 
         try
@@ -1278,6 +1329,8 @@ public sealed class RecordingManager
             {
                 _mergingSessions.Remove(sessionId);
             }
+
+            mergeCompletion.TrySetResult();
         }
     }
 

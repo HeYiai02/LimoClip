@@ -88,22 +88,25 @@ public sealed class WorkspacePlayerManagerTests
             var factory = new FakePlayerFactory();
             using var manager = new WorkspacePlayerManager(context.Services, factory.Create);
 
-            // 模拟 12 路并发起播：12 个窗格均已 EnsurePlayer 挂槽（默认 Loading），仅第 1 路先返回 RoomStatus。
-            var tiles = Enumerable.Range(1, 12).Select(i => CreateTile($"pane-{i}")).ToArray();
+            // 模拟 12 路并发起播：真实 MpvPlayerView 构造时初始态为 Offline（尚未写回 _statuses）。
+            var tiles = Enumerable.Range(1, 12).Select(i =>
+            {
+                var t = CreateTile($"pane-{i}");
+                t.LiveRoomId = Guid.NewGuid();
+                return t;
+            }).ToArray();
             var players = tiles.Select(tile => (FakeWorkspacePlayer)manager.EnsurePlayer(tile)).ToArray();
 
             var q1080 = new StreamQuality("1080p", "原画", 1080, 60, "https://example.com/1080", new Dictionary<string, string>());
             var q720 = new StreamQuality("720p", "高清", 720, 30, "https://example.com/720", new Dictionary<string, string>());
             var q480 = new StreamQuality("480p", "标清", 480, 30, "https://example.com/480", new Dictionary<string, string>());
-            var status = new RoomStatus("room-1", PlatformType.CustomStream, "标题", "主播", true, [q1080, q720, q480]);
+            var multiQualityStatus = new RoomStatus("room-1", PlatformType.CustomStream, "标题", "主播", true, [q1080, q720, q480]);
 
             players[0].CurrentQuality = q720;
             players[0].State = PlayerState.Playing;
-            manager.SetRoomStatusForTest(tiles[0].PaneId, status);
+            manager.SetRoomStatusForTest(tiles[0].PaneId, multiQualityStatus);
 
             await manager.ApplyQualityAsync(tiles[0], players[0]);
-
-            // 12 路在启时应按 12 路估算直接选 480p，而不是仅按已写回 _statuses 的 1 路停留在 720p。
             Assert.Equal("480p", players[0].CurrentQuality?.Id);
         });
     }
@@ -401,7 +404,9 @@ public sealed class WorkspacePlayerManagerTests
 
         public bool DanmakuEmoteImagesEnabled { get; set; } = true;
 
-        public PlayerState State { get; set; } = PlayerState.Loading;
+        // 模拟真实 MpvPlayerView 默认初始态为 Offline（而非 Loading）：
+        // 并发起播在批量预置或进入 StartAsync 后必须被计入在启路数下限。
+        public PlayerState State { get; set; } = PlayerState.Offline;
 
         public StreamQuality? CurrentQuality { get; set; }
 
@@ -469,17 +474,11 @@ public sealed class WorkspacePlayerManagerTests
         {
         }
 
-        public void ShowLoading(string? detail = null)
-        {
-        }
+        public void ShowLoading(string? detail = null) => State = PlayerState.Loading;
 
-        public void ShowOffline(string? detail = null)
-        {
-        }
+        public void ShowOffline(string? detail = null) => State = PlayerState.Offline;
 
-        public void ShowFailed(string? detail = null)
-        {
-        }
+        public void ShowFailed(string? detail = null) => State = PlayerState.Failed;
 
         public bool TryAdoptSessionFrom(IWorkspacePlayer source, string? detail = null)
         {

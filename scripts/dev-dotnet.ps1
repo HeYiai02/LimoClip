@@ -47,10 +47,14 @@ if (-not $dotnet) {
 
 $dotnetRoot = Split-Path -Parent $dotnet
 
-# 工程文件里 UseWindowsForms/UseWPF/WebView2 等依赖的 NuGet 包已离线还原在 .nuget/packages。
+# 工程文件里 UseWindowsForms/UseWPF/WebView2 等依赖的 NuGet 包若已离线还原在 .nuget/packages 则优先使用；
+# 外部克隆尚无仓内离线包目录时保留系统默认全局缓存，避免重复全量下载。
 $env:DOTNET_ROOT = $dotnetRoot
 $env:DOTNET_CLI_HOME = Join-Path $root '.dotnet-home'
-$env:NUGET_PACKAGES = Join-Path $root '.nuget\packages'
+$repoNugetPackages = Join-Path $root '.nuget\packages'
+if (Test-Path -LiteralPath $repoNugetPackages) {
+    $env:NUGET_PACKAGES = $repoNugetPackages
+}
 $env:DOTNET_NOLOGO = '1'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 

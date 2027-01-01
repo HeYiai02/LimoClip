@@ -24,10 +24,12 @@ internal static class ClipSelectionLogic
     internal readonly record struct SelectionBounds(TimeSpan InPoint, TimeSpan OutPoint);
 
     /// <summary>
-    /// 选区可操作上界：边录边剪安全区已建立时钳到安全可剪截止，否则为完整时长。
+    /// 选区可操作上界：边录边剪下严格以安全可剪截止为准（前 5 秒未建立安全区时为 0），离线视频为完整时长。
     /// </summary>
     internal static TimeSpan UpperBound(bool isLiveSession, TimeSpan safeClipDuration, TimeSpan duration)
-        => isLiveSession && safeClipDuration > TimeSpan.Zero ? safeClipDuration : duration;
+        => isLiveSession
+            ? (safeClipDuration > TimeSpan.Zero ? safeClipDuration : TimeSpan.Zero)
+            : duration;
 
     /// <summary>
     /// 时间轴拖动/键盘设点后的统一收敛：两端夹到 [0, upperBound]，并保证至少

@@ -79,8 +79,32 @@ public sealed class DouyuApiClient : IDisposable
 
         var safeCookie = DouyuApiParsing.NormalizeCookie(cookie);
         var betardUrl = string.Format(BetardEndpoint, Uri.EscapeDataString(roomId));
-        using var betard = await GetJsonAsync(betardUrl, safeCookie, ct);
-        var roomInfo = DouyuApiParsing.ParseRoom(betard.RootElement, roomId);
+        DouyuApiParsing.DouyuRoomInfo roomInfo;
+        try
+        {
+            using var betard = await GetJsonAsync(betardUrl, safeCookie, ct).ConfigureAwait(false);
+            roomInfo = DouyuApiParsing.ParseRoom(betard.RootElement, roomId);
+        }
+        catch (Exception ex) when (safeCookie is not null
+                                   && !ct.IsCancellationRequested
+                                   && ex is HttpRequestException or JsonException or InvalidOperationException)
+        {
+            // 登录 Cookie 过期导致 betard 被拒或返回异常页时，降级匿名重试一次并同步清除后续拉流 Cookie。
+            try
+            {
+                safeCookie = null;
+                using var anonymousBetard = await GetJsonAsync(betardUrl, cookie: null, ct).ConfigureAwait(false);
+                roomInfo = DouyuApiParsing.ParseRoom(anonymousBetard.RootElement, roomId);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                throw ex;
+            }
+        }
 
         if (!roomInfo.IsLive)
         {
@@ -104,7 +128,9 @@ public sealed class DouyuApiClient : IDisposable
         {
             return await RequestStreamQualityOnceAsync(roomId, cookie, ct).ConfigureAwait(false);
         }
-        catch (InvalidOperationException ex) when (cookie is not null && !ct.IsCancellationRequested)
+        catch (Exception ex) when (cookie is not null
+                                   && !ct.IsCancellationRequested
+                                   && ex is HttpRequestException or JsonException or InvalidOperationException)
         {
             // 登录 Cookie 过期导致 getH5Play 报错时，去掉 Cookie 降级匿名拉流重试一次。
             try
@@ -141,6 +167,7 @@ public sealed class DouyuApiClient : IDisposable
         }
 
         using var response = await _httpClient.SendAsync(request, ct);
+        response.EnsureSuccessStatusCode();
         var body = await ReadBodyAsync(response, ct);
         using var document = JsonDocument.Parse(body);
         return DouyuApiParsing.BuildQuality(document.RootElement, roomId, cookie);
@@ -156,6 +183,7 @@ public sealed class DouyuApiClient : IDisposable
         }
 
         using var response = await _httpClient.SendAsync(request, ct);
+        response.EnsureSuccessStatusCode();
         var body = await ReadBodyAsync(response, ct);
         return JsonDocument.Parse(body);
     }

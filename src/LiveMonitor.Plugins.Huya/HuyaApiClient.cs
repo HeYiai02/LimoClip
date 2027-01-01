@@ -20,7 +20,8 @@ internal sealed record HuyaRoomSnapshot(
     bool IsLive,
     IReadOnlyList<HuyaStreamLine> FlvLines,
     IReadOnlyList<HuyaBitRateInfo> BitRates,
-    int MaxBitRate);
+    int MaxBitRate,
+    string? EffectiveCookie = null);
 
 /// <summary>
 /// 虎牙移动端房间接口访问器。
@@ -77,22 +78,22 @@ internal sealed class HuyaApiClient : IDisposable
             : await ResolveRoomNumberAsync(token, ct).ConfigureAwait(false);
 
         var safeCookie = NormalizeCookie(cookie);
-        var body = await FetchProfileRoomJsonAsync(roomNumber, safeCookie, ct).ConfigureAwait(false);
+        var (body, effectiveCookie) = await FetchProfileRoomJsonAsync(roomNumber, safeCookie, ct).ConfigureAwait(false);
 
         using var document = JsonDocument.Parse(body);
         var root = document.RootElement;
         var status = HuyaApiClientParsing.ReadStatus(root);
         var message = HuyaApiClientParsing.ReadMessage(root);
 
-        if (status != 200 && status != 422 && safeCookie is not null)
+        if (status != 200 && status != 422 && effectiveCookie is not null)
         {
             // 带过期 Cookie 收到非 422 业务错误时，回退匿名重试一次。
-            var anonymousBody = await FetchProfileRoomJsonAsync(roomNumber, safeCookie: null, ct).ConfigureAwait(false);
+            var (anonymousBody, _) = await FetchProfileRoomJsonAsync(roomNumber, safeCookie: null, ct).ConfigureAwait(false);
             using var anonymousDocument = JsonDocument.Parse(anonymousBody);
             var anonymousRoot = anonymousDocument.RootElement;
             if (HuyaApiClientParsing.ReadStatus(anonymousRoot) == 200)
             {
-                return BuildRoomSnapshot(anonymousRoot, roomNumber);
+                return BuildRoomSnapshot(anonymousRoot, roomNumber, effectiveCookie: null);
             }
         }
 
@@ -103,10 +104,13 @@ internal sealed class HuyaApiClient : IDisposable
                 : $"虎牙房间接口返回错误（status={status}）：{message}");
         }
 
-        return BuildRoomSnapshot(root, roomNumber);
+        return BuildRoomSnapshot(root, roomNumber, effectiveCookie);
     }
 
-    private async Task<string> FetchProfileRoomJsonAsync(string roomNumber, string? safeCookie, CancellationToken ct)
+    private async Task<(string Body, string? EffectiveCookie)> FetchProfileRoomJsonAsync(
+        string roomNumber,
+        string? safeCookie,
+        CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, string.Format(MobileProfileEndpoint, Uri.EscapeDataString(roomNumber)));
         request.Headers.TryAddWithoutValidation("User-Agent", PlatformDefaults.UserAgent);
@@ -125,10 +129,10 @@ internal sealed class HuyaApiClient : IDisposable
         }
 
         response.EnsureSuccessStatusCode();
-        return await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        return (await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false), safeCookie);
     }
 
-    private static HuyaRoomSnapshot BuildRoomSnapshot(JsonElement root, string roomNumber)
+    private static HuyaRoomSnapshot BuildRoomSnapshot(JsonElement root, string roomNumber, string? effectiveCookie)
     {
         if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
         {
@@ -181,7 +185,8 @@ internal sealed class HuyaApiClient : IDisposable
             isLive,
             flvLines,
             bitRates,
-            maxBitRate);
+            maxBitRate,
+            effectiveCookie);
     }
 
     /// <summary>清洗 Cookie：去掉换行，空值返回 null（防止请求头注入）。</summary>

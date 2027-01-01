@@ -134,4 +134,23 @@ public sealed class SegmentOverlapPlannerTests
 
         Assert.Equal(0.0, trims[1].TotalSeconds, 3);
     }
+
+    [Fact]
+    public void ComputeStartTrims_StreamPtsOverlapWithWallClockDelay_DoesNotInflateSubsequentWallEnd()
+    {
+        // 第 2 段重连耗时 2s（墙钟 12s 起），但 CDN 从缓存重发了 1.5s 旧 GOP（pts 108.5..116.5，时长 8s），
+        // 真实直播进度推进到 16.5s；第 3 段在墙钟 17s 起流（pts 117.0..122.0），与第 2 段无重叠，不应被误裁 3s。
+        var segments = new[]
+        {
+            new RecordedSegment("part1", TimeSpan.FromSeconds(10), 100.0, TimeSpan.Zero),
+            new RecordedSegment("part2", TimeSpan.FromSeconds(8), 108.5, TimeSpan.FromSeconds(12)),
+            new RecordedSegment("part3", TimeSpan.FromSeconds(5), 117.0, TimeSpan.FromSeconds(17)),
+        };
+
+        var trims = SegmentOverlapPlanner.ComputeStartTrims(segments);
+
+        Assert.Equal(0.0, trims[0].TotalSeconds, 3);
+        Assert.Equal(1.5, trims[1].TotalSeconds, 3);
+        Assert.Equal(0.0, trims[2].TotalSeconds, 3);
+    }
 }

@@ -76,7 +76,7 @@ public sealed class WaveformService : IWaveformService
 
         var peaks = await ExtractAudioPeaksAsync(videoPath, duration, bucketCount, ct).ConfigureAwait(false);
         var (density, maxPerBucket) = await BuildDanmakuDensityAsync(
-            companionDanmakuPath, duration, bucketCount, ct).ConfigureAwait(false);
+            videoPath, companionDanmakuPath, duration, bucketCount, ct).ConfigureAwait(false);
 
         var result = new WaveformData(duration, peaks, density, maxPerBucket);
         await TryWriteCacheAsync(cachePath, result).ConfigureAwait(false);
@@ -249,8 +249,9 @@ public sealed class WaveformService : IWaveformService
         }
     }
 
-    /// <summary>按 offsetMs 把弹幕聚合成密度桶并归一化；无 jsonl 或读失败时全 0。</summary>
+    /// <summary>按 offsetMs 把弹幕聚合成密度桶并归一化（存在分片映射表时同步换算偏移并过滤跳段空档）；无 jsonl 或读失败时全 0。</summary>
     private static async Task<(float[] Density, int MaxPerBucket)> BuildDanmakuDensityAsync(
+        string videoPath,
         string? jsonlPath,
         TimeSpan duration,
         int bucketCount,
@@ -284,11 +285,27 @@ public sealed class WaveformService : IWaveformService
             return (density, 0);
         }
 
+        var offsetMap = Recording.SegmentOffsetMapFile.TryLoad(videoPath);
         var counts = new int[bucketCount];
         var max = 0;
         foreach (var item in items)
         {
-            var index = (int)(item.OffsetMs / msPerBucket);
+            var effectiveOffsetMs = (double)item.OffsetMs;
+            if (offsetMap is { IsEmpty: false })
+            {
+                if (!offsetMap.TryMapOffset(
+                        TimeSpan.FromMilliseconds(Math.Max(0L, item.OffsetMs)),
+                        out var mapped,
+                        out var isInSkippedGap)
+                    || isInSkippedGap)
+                {
+                    continue;
+                }
+
+                effectiveOffsetMs = mapped.TotalMilliseconds;
+            }
+
+            var index = (int)(effectiveOffsetMs / msPerBucket);
             if (index < 0)
             {
                 index = 0;
@@ -320,9 +337,19 @@ public sealed class WaveformService : IWaveformService
     {
         var fullPath = Path.GetFullPath(videoPath);
         var info = new FileInfo(fullPath);
+        var sidecarPath = Recording.SegmentOffsetMapFile.GetPath(fullPath);
+        var sidecarStamp = string.Empty;
+        if (File.Exists(sidecarPath))
+        {
+            var sidecarInfo = new FileInfo(sidecarPath);
+            sidecarStamp = string.Create(
+                CultureInfo.InvariantCulture,
+                $"|{sidecarInfo.Length}|{sidecarInfo.LastWriteTimeUtc.Ticks}");
+        }
+
         var material = string.Create(
             CultureInfo.InvariantCulture,
-            $"{fullPath}|{info.Length}|{info.LastWriteTimeUtc.Ticks}|{bucketCount}");
+            $"{fullPath}|{info.Length}|{info.LastWriteTimeUtc.Ticks}|{bucketCount}{sidecarStamp}");
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(material))).ToLowerInvariant();
         return Path.Combine(_cacheDirectory, hash + ".wf.json");
     }

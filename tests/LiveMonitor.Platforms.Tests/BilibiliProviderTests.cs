@@ -155,6 +155,38 @@ public sealed class BilibiliProviderTests
         Assert.Contains("qn=250", quality.StreamUrl, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task GetRoomStatusAsync_WhenExpiredCookieRejected_FallsBackToAnonymousWithoutCookieHeader()
+    {
+        using var handler = new TestHttpMessageHandler(request =>
+        {
+            if (request.Headers.Contains("Cookie"))
+            {
+                return TestHttpMessageHandler.Json("""{"code":-101,"message":"账号未登录"}""", System.Net.HttpStatusCode.Unauthorized);
+            }
+
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/room/v1/Room/get_info", StringComparison.Ordinal))
+            {
+                return TestHttpMessageHandler.Json(RoomInfo());
+            }
+
+            if (path.EndsWith("/get_anchor_in_room", StringComparison.Ordinal))
+            {
+                return TestHttpMessageHandler.Json(AnchorInfo);
+            }
+
+            return TestHttpMessageHandler.Json(PlayInfo(250));
+        });
+        var provider = new BilibiliProvider(new HttpClient(handler));
+
+        var status = await provider.GetRoomStatusAsync("7734200", "SESSDATA=expired; DedeUserID=42");
+
+        Assert.True(status.IsLive);
+        var quality = Assert.Single(status.AvailableQualities);
+        Assert.False(quality.RequiredHeaders.ContainsKey("Cookie"), "降级匿名拉流后不应继续向播放器/录制器传递失效 Cookie。");
+    }
+
     private static TestHttpMessageHandler CreateHandler()
     {
         return new TestHttpMessageHandler(request =>

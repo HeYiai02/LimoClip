@@ -66,6 +66,8 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
     private readonly LiveClipSession _liveSession = new();
     private readonly LiveSessionCoordinator _liveSync;
     private bool _isAutoSyncEnabled = true;
+    private bool _pendingLiveAutoExpand;
+    private bool _awaitingSegmentedLiveCompletion;
 
     public ClipStudioViewModel(
         IRecordingSessionRepository sessions,
@@ -185,9 +187,15 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
                 return;
             }
 
-            // 同一场次已经在剪辑台打开（如刷新列表后重建了下拉项）时不重复全量加载：
-            // 重开会重新探测视频、重置选区与 ASR 结果，导致「录制结束切离线」刚恢复的状态被冲掉。
-            if (_currentSession is not null && _currentSession.Id == value.Session.Id && HasVideo)
+            // 同一场次已经在剪辑台打开同一视频文件（如刷新列表后重建了下拉项）时不重复全量加载：
+            // 重开会重新探测视频、重置选区与 ASR 结果，导致「录制结束切离线」刚恢复的状态被冲掉；
+            // 但若此前处于 .part001 分片而现在已合并为最终文件，必须允许重新加载完整成片。
+            if (!IsLiveSession
+                && !value.IsLive
+                && _currentSession is not null
+                && _currentSession.Id == value.Session.Id
+                && HasVideo
+                && string.Equals(_currentVideoPath, value.Session.VideoFilePath, StringComparison.OrdinalIgnoreCase))
             {
                 return;
             }
@@ -544,6 +552,19 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
             return;
         }
 
+        if (_selectedSession is not null)
+        {
+            _suppressSessionOpen = true;
+            try
+            {
+                SelectedSession = null;
+            }
+            finally
+            {
+                _suppressSessionOpen = false;
+            }
+        }
+
         await OpenVideoCoreAsync(path, ClipStudioPresentationLogic.FindCompanionDanmaku(path), session: null).ConfigureAwait(true);
     }
 
@@ -556,6 +577,8 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
         }
 
         // 切到离线视频：退出边录边剪状态（定时器/安全截止/分片信息）。
+        _awaitingSegmentedLiveCompletion = false;
+        _pendingLiveAutoExpand = false;
         ExitLiveMode();
 
         _loadVersion++;
@@ -652,6 +675,7 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
         }
         catch (Exception ex)
         {
+            IsWaveformLoading = false;
             StatusText = ClipStudioStatusText.VideoLoadFailed(ex.Message);
         }
         finally
@@ -759,7 +783,8 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
         RecordingSession session,
         TimeSpan duration,
         CancellationToken ct,
-        SegmentOffsetMap? offsetMap = null)
+        SegmentOffsetMap? offsetMap = null,
+        IReadOnlyDictionary<Guid, ClipHighlightItemViewModel>? preservedItems = null)
     {
         try
         {
@@ -778,7 +803,26 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
             var markers = new List<ClipHighlightMarker>(projections.Count);
             foreach (var projection in projections)
             {
-                Highlights.Add(new ClipHighlightItemViewModel(projection.Event, projection.Position));
+                ClipHighlightItemViewModel item;
+                if (preservedItems is not null
+                    && preservedItems.TryGetValue(projection.Event.Id, out var existing)
+                    && (existing.IsTranscribing || existing.Position == projection.Position))
+                {
+                    item = existing;
+                }
+                else
+                {
+                    item = new ClipHighlightItemViewModel(projection.Event, projection.Position);
+                    if (preservedItems is not null && preservedItems.TryGetValue(projection.Event.Id, out var prev))
+                    {
+                        item.IsSelected = prev.IsSelected;
+                        item.IsTranscribing = prev.IsTranscribing;
+                        item.AsrResult = prev.AsrResult;
+                        item.AsrError = prev.AsrError;
+                    }
+                }
+
+                Highlights.Add(item);
                 markers.Add(new ClipHighlightMarker(projection.Position, projection.Event.TriggerReason));
             }
 
@@ -960,6 +1004,7 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
             return;
         }
 
+        _pendingLiveAutoExpand = false;
         _inPoint = inPoint;
         _outPoint = outPoint;
         OnPropertyChanged(nameof(InPoint));
@@ -1052,7 +1097,7 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
 
     string? IClipAsrHost.CurrentVideoPath => _currentVideoPath;
 
-    TimeSpan IClipAsrHost.Duration => _duration;
+    TimeSpan IClipAsrHost.Duration => ClipSelectionLogic.UpperBound(IsLiveSession, SafeClipDuration, _duration);
 
     TimeSpan IClipAsrHost.InPoint => _inPoint;
 
@@ -1179,19 +1224,18 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
             _owner.UpdateLiveClipProgress(latest);
             _owner.Duration = _owner.LiveRecordedDuration;
 
-            // 刚进入边录边剪时若因录制初期未形成安全缓冲导致出点停在 0，
+            // 刚进入边录边剪时若因录制初期未形成安全缓冲（0 <= RecordedDuration <= 5s）导致选区停在 0，
             // 首次同步使 SafeClipDuration 达到最小选区后自动展开为 [0, SafeClipDuration]。
-            if (_owner._outPoint == TimeSpan.Zero &&
+            if ((_owner._pendingLiveAutoExpand || _owner._outPoint == TimeSpan.Zero) &&
                 _owner.SafeClipDuration >= ClipSelectionLogic.MinSelection)
             {
+                _owner._pendingLiveAutoExpand = false;
                 _owner.UpdateSelection(TimeSpan.Zero, _owner.SafeClipDuration);
                 _owner.RaiseTimelineChanged();
             }
 
             // 播放头不能停在安全区之外（导出/seek 都以安全截止为上限）。
-            var maxPosition = _owner.SafeClipDuration > TimeSpan.Zero
-                ? _owner.SafeClipDuration
-                : _owner.LiveRecordedDuration;
+            var maxPosition = ClipSelectionLogic.UpperBound(true, _owner.SafeClipDuration, _owner.LiveRecordedDuration);
             if (_owner.Position > maxPosition)
             {
                 _owner.Position = maxPosition;
@@ -1225,9 +1269,15 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
                 return;
             }
 
+            var preserved = new Dictionary<Guid, ClipHighlightItemViewModel>(_owner.Highlights.Count);
+            foreach (var existing in _owner.Highlights)
+            {
+                preserved[existing.HighlightEvent.Id] = existing;
+            }
+
             _owner.Highlights.Clear();
             _owner.HighlightMarkers = Array.Empty<ClipHighlightMarker>();
-            await _owner.LoadHighlightsAsync(session, duration, ct).ConfigureAwait(true);
+            await _owner.LoadHighlightsAsync(session, duration, ct, preservedItems: preserved).ConfigureAwait(true);
         }
 
         public void RequestPlayerReload() => _owner.LiveReloadRequested?.Invoke();
@@ -1240,6 +1290,8 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
 
         public void StopForSegmentedRecording(int partNumber)
         {
+            _owner._awaitingSegmentedLiveCompletion = true;
+            _owner._pendingLiveAutoExpand = false;
             _owner.ExitLiveMode();
             _owner.RaiseTimelineChanged();
             _owner.StatusText = ClipStudioStatusText.LiveSyncStoppedBySegment(partNumber);
@@ -1306,12 +1358,14 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
                 ? "h264"
                 : metadata!.VideoCodec;
 
+            _owner._awaitingSegmentedLiveCompletion = false;
             _owner.StartLiveClipSession(liveInfo, partPath);
             _owner.Duration = _owner.LiveRecordedDuration;
             _owner.VideoSubtitle = ClipStudioPresentationLogic.BuildLiveVideoSubtitle(session, liveInfo, metadata);
             _owner.Position = TimeSpan.Zero;
-            if (_owner.Duration <= TimeSpan.Zero)
+            if (_owner.SafeClipDuration < ClipSelectionLogic.MinSelection)
             {
+                _owner._pendingLiveAutoExpand = true;
                 _owner._inPoint = TimeSpan.Zero;
                 _owner._outPoint = TimeSpan.Zero;
                 _owner.OnPropertyChanged(nameof(ClipStudioViewModel.InPoint));
@@ -1320,9 +1374,8 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
             }
             else
             {
-                _owner.UpdateSelection(
-                    TimeSpan.Zero,
-                    _owner.SafeClipDuration > TimeSpan.Zero ? _owner.SafeClipDuration : _owner.LiveRecordedDuration);
+                _owner._pendingLiveAutoExpand = false;
+                _owner.UpdateSelection(TimeSpan.Zero, _owner.SafeClipDuration);
             }
             _owner.Highlights.Clear();
             _owner.HighlightMarkers = Array.Empty<ClipHighlightMarker>();
@@ -1361,6 +1414,8 @@ public sealed partial class ClipStudioViewModel : ObservableObject, IDisposable,
         public LiveSessionCompletionHost(ClipStudioViewModel owner) => _owner = owner;
 
         public bool IsDisposed => _owner._disposed;
+
+        public bool IsAwaitingSegmentedCompletion => _owner._awaitingSegmentedLiveCompletion;
 
         public Guid? CurrentSessionId => _owner._currentSession?.Id;
 

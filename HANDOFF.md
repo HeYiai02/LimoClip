@@ -1,13 +1,13 @@
-# 交接文档 — PR1 / PR2 / PR3 已全部完成
+# 交接文档 — v0.8.0 及全量复核补丁已完成
 
-更新时间：2026-12-03。接手者请先读根目录 `AGENTS.md`（构建环境、测试纪律、文件约定），本文件记录当前状态、已验证结论与真机冒烟项。
+更新时间：2026-12-04。接手者请先读根目录 `AGENTS.md`（构建环境、测试纪律、文件约定），本文件记录当前状态、已验证结论与真机冒烟项。
 
 ## 一句话现状
 
-- 工作区 **`E:\code\limoclip`**（2026-12-03 从 `E:\code\liveSurveilance` 迁移，原目录仅作只读备份），当前分支 `feat/pr3-p2-fixes`（基于 `main` `a9d6282`）。
-- 深度 Code Review 清单的 **PR1（8 项 P0）**、**PR2（12 项 P1）**、**6 平台过期 Cookie 自动降级修复**（均已合入 `main` `a9d6282`）以及 **PR3（`3.1`–`3.8` 全部 + `3.9` 重命名）** 已全部完成，Release 全量构建 0 错误、五套全量测试 **3416 / 3416 通过**（Danmaku 126、Platforms 902、Media 315、Data 38、Desktop 2035）。
+- 工作区 **`E:\code\limoclip`**（2026-12-03 从 `E:\code\liveSurveilance` 迁移，原目录仅作只读备份），当前分支 `main`（基于 `v0.8.0` `15bfe7e` 含后续全量复核补丁）。
+- 深度 Code Review 清单的 **PR1（8 项 P0）**、**PR2（12 项 P1）**、**6 平台过期 Cookie 自动降级修复**、**PR3（`3.1`–`3.8` 全部 + `3.9` 重命名）**、**工作区并发起播（`ce78073`）与退出焦点分级并发追实时（`8e593e9`）** 及 **`8788aaf..v0.8.0` 全量复核检出的 14 项补丁（H-1~H-8 + M-1~M-6）** 已全部完成，Release 全量构建 0 错误、五套全量测试 **3459 / 3459 通过**（Danmaku 126、Platforms 909、Media 322、Data 38、Desktop 2064）。
 - 唯一未执行的条目为 `3.9` 可选的 `Desktop/ViewModels/` 59 文件目录整理（按默认范围跳过）。
-- 下一步：按真机冒烟清单复核 UI 交互项后，将 `feat/pr3-p2-fixes` 合并入 `main`。
+- 下一步：按真机冒烟清单验收桌面 UI 交互项后提交本次复核补丁。
 
 ## 先用 3 条命令确认现状
 
@@ -15,7 +15,7 @@
 # 构建（本机没有全局 dotnet，统一走仓库内便携 SDK）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 build LiveMonitor.sln -c Release --no-restore
 
-# 全量测试（约 2 分钟，期望 3416 通过 / 0 失败）
+# 全量测试（约 1.5 分钟，期望 3459 通过 / 0 失败）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 test LiveMonitor.sln -c Release --no-build
 
 # 核对工作区改动量（应无 CRLF churn）
@@ -101,4 +101,15 @@ git diff --ignore-cr-at-eol --stat
 | 3.6 | `ae7b2e8` | `ClipStudioViewModel` 的 `SetInFromPosition`/`SetOutFromPosition`/`JumpToHighlight` 对齐 `ClipSelectionLogic.UpperBound`；`LiveSessionSyncHost.ApplyProgress` 在初期 `_outPoint == 0` 且首次建立安全区时自动展开选区为 `[0, SafeClipDuration]` | `ClipStudioViewModelTests`（+2） |
 | 3.7 | `2f74e2c` | 抽离 `MainWindowShortcutLogic`；`MainWindow.axaml.cs` 在剪辑台拦截侧栏按钮、改用 `RoutingStrategies.Tunnel` 监听窗口键盘事件并过滤 `Ctrl/Alt/Meta` 与 `TextBox/ComboBox/Slider`、`OnSettings` 将 `ApplyDanmakuMasterSettingAsync` 纳入 `try/catch` | `MainWindowShortcutLogicTests`（+18） |
 | 3.8 | `f6d55ac` | `.github/workflows/ci.yml` 的 `tools` 缓存键纳入 `tools/cacert.crt`，测试日志改为 `--logger trx` 避免多工程 `.trx` 同名覆盖 | CI 工作流配置检查 |
-| 3.9 | `068fe5c` | 将 `ReconnectPolicy` 及对应测试/文档引用重命名为 `PlayerReconnectPolicy`；跳过可选的 `Desktop/ViewModels/` 59 文件目录整理 | 全量 3416 测试回归 |
+| 3.9 | `068fe5c` | 将 `ReconnectPolicy` 及对应测试/文档引用重命名为 `PlayerReconnectPolicy`；跳过可选的 `Desktop/ViewModels/` 59 文件目录整理 | 全量测试回归 |
+
+## v0.8.0 新增特性与 `8788aaf..v0.8.0` 复核补丁明细
+
+| 主题 | 关键改动 | 回归测试 |
+| --- | --- | --- |
+| 工作区并发起播与在启路数下限（`ce78073` + H-1） | `MainWindowViewModel.StartTilesConcurrentlyAsync` 并发起播；`WorkspacePlayerManager` 通过 `_pendingInitialPanes` 与 `_starts` 统计在启路数下限（不依赖真实 `MpvPlayerView` 初始 `Offline` 状态），并在 `_parseGate.Release()` 与 `StartAsync` 异常分支加释放守卫 | `MainWindowViewModelTests`、`WorkspacePlayerManagerTests` |
+| 退出焦点分级追实时与全局静音正交快照（`8e593e9` + H-2/H-3/M-5） | `FocusResumePolicy` 按 `<5s` / `5–60s` / `>=60s` 分级恢复；维护 `_pendingFocusResumes` 账本防止退出焦点追实时在途重入焦点后卡在暂停/取消态；`_masterMuteSnapshot` 与 `_focusMuteSnapshot` 层级正交读写，焦点期解除全局静音立即打开浮层声音并保持隐藏后台静音；`ReloadLiveEdgeAsync` 后补调 `ApplyQualityAsync` | `FocusResumePolicyTests`、`FocusRenderInvariantTests` |
+| 录制、合并与离线波形密度加固（H-5 + M-1/M-3/M-4） | `RecordingSessionWorker.TryStartNextPartAsync` 在挂载事件前清零 `_recorderExited` 避免吞掉新分段秒退信号，`OnProgress` 补实例守卫；`FfmpegSegmentMerger` 为时长探测补动态超时并对非零退出的残缺单分片强制走重封装；PTS 重叠裁剪对齐 `SegmentOffsetMap` 起点且 `WaveformService` 弹幕密度接入 `.offsets.json`；`RecordingManager.DisposeAsync` 等待在途 `RetryMergeAsync` 与 `_startGate` | `RecordingSessionWorkerTests`、`SegmentMergerTests`、`SegmentOverlapPlannerTests`、`SegmentOffsetMapTests`、`WaveformServiceTests`、`RecordingManagerTests` |
+| 播放器代际派发守卫与剪辑台边界（H-4/H-6/H-7 + M-2） | `PlayerLoadCycle` 增加 `PendingDispatched`（`MarkDispatched`）并在 `CancelPending` 递增代际号；`ClipPlaybackStateLogic.ClassifyEnd` 支持重载期间报错唤醒等待任务并在 live 模式忽略 EOF；`ClipSelectionLogic.UpperBound` 在 live 未建安全区时严格钳到 `0` 并支持真实 `0 < t <= 5s` 自动展开；边录边剪同步保留高能卡片 ASR 结果，分段停止后录制完成自动切入完整录像 | `PlayerLoadCycleTests`、`ClipPlaybackStateLogicTests`、`ClipSelectionLogicTests`、`ClipStudioViewModelTests` |
+| 六平台过期 Cookie 降级跨层补齐（H-8） | `BilibiliDanmakuClient` / `BilibiliProvider` 填充 `HttpRequestException.StatusCode` 并支持拉流侧匿名降级；`HuyaApiClient` 传回 `EffectiveCookie` 使降级后拉流头与弹幕不再带失效 Cookie；补齐 `YouTubeProvider`、`DouyuApiClient`（`betard`）、`TwitchProvider`（`yt-dlp` 兜底）匿名重试；`DouyinApiClient` 默认禁用 `CookieContainer` | 6 平台测试集（+7） |
+| 发布脚本与文档同步（`15bfe7e` + M-6） | `dev-dotnet.ps1` 改用 `$args` 透传短参数且仅在仓内存在 `.nuget\packages` 时覆盖 `NUGET_PACKAGES`；`package-release.ps1` 接入便携 SDK 并更新默认版本与 `+build` 元数据切分 | 全量 3459 测试回归 |

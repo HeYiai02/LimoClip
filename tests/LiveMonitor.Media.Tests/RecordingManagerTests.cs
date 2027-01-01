@@ -1192,6 +1192,10 @@ public sealed class RecordingManagerTests
         Assert.Single(harness.Recorders);
         Assert.True(((IRecordingTargetPollerHost)harness.Manager).IsAutoRestartSuppressed(room.Id));
         Assert.DoesNotContain(harness.Logs, log => log.Contains("断流续录成功"));
+
+        var retriesField = typeof(RecordingManager).GetField("_retries", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var retriesDict = (System.Collections.IDictionary)retriesField.GetValue(harness.Manager)!;
+        Assert.False(retriesDict.Contains(room.Id), "房间已被手动停录抑制后应从续录队列移除，避免后台每 5s 空转查库。");
     }
 
     [Fact]
@@ -1868,6 +1872,40 @@ public sealed class RecordingManagerTests
         Assert.DoesNotContain(harness.Logs, log => log.Contains("尝试续录"));
         Assert.DoesNotContain(harness.StatusMessages, message => message.Contains("准备续录"));
         Assert.Equal(statusCallsBeforeStop, harness.Provider.StatusCalls);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhileRetryMergeInFlight_WaitsForMergeCompletionBeforeReturning()
+    {
+        await using var harness = CreateHarness();
+        await harness.InitializeAsync();
+        var room = harness.AddRoom();
+        var directory = Path.Combine(harness.RootDirectory, "dispose-wait-merge");
+        Directory.CreateDirectory(directory);
+        var videoPath = Path.Combine(directory, "session.mkv");
+        var partPath = Path.Combine(directory, "session.part001.mkv");
+        await File.WriteAllBytesAsync(partPath, new byte[] { 1, 2, 3, 4 });
+
+        var session = SeedSession(harness, room, RecordingStatus.Failed, videoPath, fileSize: 0);
+        var mergeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseMerge = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.SegmentMerger.BeforeMergeAsync = async () =>
+        {
+            mergeEntered.TrySetResult();
+            await releaseMerge.Task.ConfigureAwait(false);
+        };
+
+        var mergeTask = harness.Manager.RetryMergeAsync(session.Id);
+        await mergeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var disposeTask = harness.Manager.DisposeAsync().AsTask();
+        await Task.Delay(100);
+        Assert.False(disposeTask.IsCompleted, "在途 RetryMergeAsync 未完成前 DisposeAsync 不应提前关闭 JobGuard 返回。");
+
+        releaseMerge.TrySetResult();
+        var mergeResult = await mergeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(mergeResult.Merged);
     }
 
     private static async Task CreateTestVideoAsync(string ffmpegPath, string outputPath)

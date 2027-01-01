@@ -99,12 +99,13 @@ public sealed class HuyaDanmakuClient : IDanmakuClient
             }
             else
             {
+                var effectiveCookie = snapshot.EffectiveCookie;
                 var uri = new Uri(HuyaPacketParser.BuildSocketUrl(HuyaPacketParser.CreateGuid()));
                 try
                 {
-                    socket = await ConnectSocketAsync(_cookie, uri, ct).ConfigureAwait(false);
+                    socket = await ConnectSocketAsync(effectiveCookie, uri, ct).ConfigureAwait(false);
                 }
-                catch (WebSocketException wsEx) when (_cookie is not null && !ct.IsCancellationRequested)
+                catch (WebSocketException wsEx) when (effectiveCookie is not null && !ct.IsCancellationRequested)
                 {
                     // 过期 Cookie 导致 WebSocket 握手被拒时，自动去掉 Cookie 降级匿名重连一次。
                     try
@@ -122,12 +123,24 @@ public sealed class HuyaDanmakuClient : IDanmakuClient
                 }
             }
 
+            var cts = new CancellationTokenSource();
             _socket = socket;
-            _cts = new CancellationTokenSource();
-            await SendAsync(HuyaPacketParser.BuildSubscribe((ulong)snapshot.PresenterUid), ct).ConfigureAwait(false);
+            _cts = cts;
+            try
+            {
+                await SendAsync(HuyaPacketParser.BuildSubscribe((ulong)snapshot.PresenterUid), ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                _socket = null;
+                _cts = null;
+                cts.Dispose();
+                socket.Dispose();
+                throw;
+            }
 
             Interlocked.Exchange(ref _connectState, 2);
-            var token = _cts.Token;
+            var token = cts.Token;
             _receiveLoop = Task.Run(() => ReceiveLoopAsync(token), CancellationToken.None);
         }
         catch

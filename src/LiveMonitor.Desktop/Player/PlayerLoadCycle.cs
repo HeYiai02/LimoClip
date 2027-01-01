@@ -26,8 +26,22 @@ internal sealed class PlayerLoadCycle
     /// <summary>当前等待结果的最新加载；没有则为 null。</summary>
     public PlayerLoad? Pending => Volatile.Read(ref _pending);
 
-    /// <summary>取消当前挂起的加载（停止播放/销毁视图/移交上下文时用），不标记为失败。</summary>
-    public void CancelPending() => Interlocked.Exchange(ref _pending, null)?.Cancel();
+    /// <summary>当前已向 mpv 下发 loadfile 的挂起加载；尚未派发前返回 null，避免旧流迟到事件误伤新加载。</summary>
+    public PlayerLoad? PendingDispatched
+    {
+        get
+        {
+            var pending = Volatile.Read(ref _pending);
+            return pending is { IsDispatched: true } ? pending : null;
+        }
+    }
+
+    /// <summary>取消当前挂起的加载（停止播放/销毁视图/移交上下文时用），并推进代际号使旧加载失效。</summary>
+    public void CancelPending()
+    {
+        Interlocked.Increment(ref _generation);
+        Interlocked.Exchange(ref _pending, null)?.Cancel();
+    }
 
     /// <summary>判断某次加载是否还是视图的最新一次。旧加载的 catch 必须据此跳过状态更新。</summary>
     public bool IsCurrent(PlayerLoad load) => Volatile.Read(ref _generation) == load.Generation;
@@ -42,6 +56,7 @@ internal sealed class PlayerLoad
     private readonly PlayerLoadCycle _owner;
     private readonly TaskCompletionSource<bool> _completion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _dispatched;
 
     internal PlayerLoad(PlayerLoadCycle owner, long generation, string timeoutMessage)
     {
@@ -59,8 +74,14 @@ internal sealed class PlayerLoad
     /// <summary>等待 mpv 完成加载的任务。</summary>
     public Task Task => _completion.Task;
 
-    /// <summary>是否仍是视图的最新一次加载；被新加载取代后为 false。</summary>
+    /// <summary>是否仍是视图的最新一次加载；被新加载取代或停止播放后为 false。</summary>
     public bool IsCurrent => _owner.IsCurrent(this);
+
+    /// <summary>本次加载是否已向 mpv 实际发出 loadfile 命令。</summary>
+    public bool IsDispatched => Volatile.Read(ref _dispatched) != 0;
+
+    /// <summary>标记本次加载已实际向 mpv 下发 loadfile 命令。</summary>
+    public void MarkDispatched() => Volatile.Write(ref _dispatched, 1);
 
     /// <summary>标记加载成功；已被新加载取代时返回 false（不得改写新加载的状态）。</summary>
     public bool TryComplete()

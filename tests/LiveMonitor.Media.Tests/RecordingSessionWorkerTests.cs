@@ -309,6 +309,46 @@ public sealed class RecordingSessionWorkerTests
     }
 
     [Fact]
+    public async Task PartRestart_NewRecorderExitsBeforeStartContinuation_AdvancesToNextRetryInsteadOfStalling()
+    {
+        await using var harness = new WorkerHarness();
+        harness.SetLive();
+
+        // 第 0 次续段：模拟 ffmpeg 启动后几毫秒内立即报错退出（在 StartAsync 异步续体恢复前已触发单次 OnExited）。
+        // 若 TryStartNextPartAsync 在 StartAsync 返回后无条件把 _recorderExited 清回 false，
+        // 该真实退出信号会被吞掉，监控循环不会继续尝试下一轮续段。
+        FakeFullStreamRecorder? instantExitRecorder = null;
+        harness.RecorderConfigs.Enqueue(recorder =>
+        {
+            instantExitRecorder = recorder;
+            recorder.StartHook = async () =>
+            {
+                await Task.Yield();
+                recorder.RaiseExit(1, "403 Instant Exit");
+            };
+        });
+
+        var worker = harness.CreateWorker();
+        await worker.StartAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        worker.StartMonitoring();
+
+        var initial = harness.Recorders[0];
+        initial.RaiseAnchor(harness.Clock.Now);
+        harness.Clock.Advance(TimeSpan.FromSeconds(4));
+        initial.RaiseProgress(TimeSpan.FromSeconds(4), 4096, 1600);
+        initial.RaiseExit(1, "CDN 断流");
+
+        await RecordingManagerHarness.WaitUntilAsync(
+            () => harness.Recorders.Count >= 3 && harness.Recorders[2].IsRunning,
+            timeoutMilliseconds: 3000,
+            message: "新分段启动即退出后应继续触发下一轮续段而非丢失退出信号。");
+
+        Assert.NotNull(instantExitRecorder);
+        Assert.True(instantExitRecorder!.DisposeCount >= 1);
+        Assert.True(harness.Recorders[2].IsRunning);
+    }
+
+    [Fact]
     public async Task FinalizeAsync_WhenMergeFails_KeepsCompletedStatusWithMergeNote()
     {
         await using var harness = new WorkerHarness();

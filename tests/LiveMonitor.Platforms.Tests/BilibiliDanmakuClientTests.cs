@@ -544,6 +544,51 @@ public sealed class BilibiliDanmakuClientTests
         Assert.Equal(1, sockets[0].DisposeCount);
     }
 
+    [Fact]
+    public async Task ConnectAsync_GetDanmuInfoReturns403WithCookie_FallsBackToGuestAndSucceeds()
+    {
+        const string loggedInNavJson = """
+            {"code":0,"message":"0","data":{"isLogin":true,"mid":42,"wbi_img":{
+                "img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                "sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}
+            """;
+        const string danmuInfoJson = """
+            {"code":0,"message":"0","data":{"token":"guest-token","host_list":[
+                {"host":"broadcastlv.chat.bilibili.com","wss_port":443,"ws_port":2244,"port":2243}]}}
+            """;
+
+        using var handler = new TestHttpMessageHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.Contains("web-interface/nav", StringComparison.Ordinal))
+            {
+                return TestHttpMessageHandler.Json(loggedInNavJson);
+            }
+
+            if (path.Contains("getDanmuInfo", StringComparison.Ordinal))
+            {
+                return request.Headers.Contains("Cookie")
+                    ? TestHttpMessageHandler.Json("""{"code":-403,"message":"forbidden"}""", HttpStatusCode.Forbidden)
+                    : TestHttpMessageHandler.Json(danmuInfoJson);
+            }
+
+            return TestHttpMessageHandler.Json("""{"code":0,"data":{"b_3":"spi-buvid-3"}}""");
+        });
+        using var http = new HttpClient(handler);
+        var socket = new FakeBilibiliWebSocketConnection
+        {
+            RespondToSend = packet => IsOperation(packet, BilibiliPacketParser.OpClientAuth) ? AuthReply(0) : null,
+        };
+        await using var client = CreateClient(http, socket, "DedeUserID=42; SESSDATA=expired");
+
+        await client.ConnectAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        var auth = await socket.AuthorizationSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var json = Encoding.UTF8.GetString(auth, BilibiliPacketParser.HeaderSize, auth.Length - BilibiliPacketParser.HeaderSize);
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal(0, document.RootElement.GetProperty("uid").GetInt64());
+    }
+
     private static BilibiliDanmakuClient CreateClient(
         HttpClient http,
         FakeBilibiliWebSocketConnection socket,

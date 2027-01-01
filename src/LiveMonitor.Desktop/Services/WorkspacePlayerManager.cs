@@ -30,6 +30,7 @@ public sealed class WorkspacePlayerManager : IDisposable
     private readonly DispatcherTimer _dropTimer;
     private readonly object _gate = new();
     private readonly HashSet<string> _autoCompactPanes = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _pendingInitialPanes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _downgradedMaxHeights = new(StringComparer.Ordinal);
     private readonly Func<GpuLoadSnapshot>? _gpuLoad;
     private static readonly TimeSpan OfflinePollDelay = TimeSpan.FromSeconds(60);
@@ -83,6 +84,10 @@ public sealed class WorkspacePlayerManager : IDisposable
             lock (_gate)
             {
                 _playerByPane[tile.PaneId] = existing;
+                if (tile.HasRoom && !_statuses.ContainsKey(tile.PaneId))
+                {
+                    _pendingInitialPanes.Add(tile.PaneId);
+                }
             }
 
             return existing;
@@ -94,6 +99,10 @@ public sealed class WorkspacePlayerManager : IDisposable
         lock (_gate)
         {
             _playerByPane[tile.PaneId] = player;
+            if (tile.HasRoom && !_statuses.ContainsKey(tile.PaneId))
+            {
+                _pendingInitialPanes.Add(tile.PaneId);
+            }
         }
 
         return player;
@@ -131,6 +140,12 @@ public sealed class WorkspacePlayerManager : IDisposable
             _playerByPane[newTile.PaneId] = newPlayer;
             if (!string.Equals(oldTile.PaneId, newTile.PaneId, StringComparison.Ordinal))
             {
+                _pendingInitialPanes.Remove(oldTile.PaneId);
+                if (_statuses.Remove(oldTile.PaneId, out var migratedStatus))
+                {
+                    _statuses[newTile.PaneId] = migratedStatus;
+                }
+
                 if (_autoCompactPanes.Remove(oldTile.PaneId))
                 {
                     _autoCompactPanes.Add(newTile.PaneId);
@@ -204,6 +219,12 @@ public sealed class WorkspacePlayerManager : IDisposable
             var room = await _services.Rooms.GetByIdAsync(tile.LiveRoomId, cts.Token);
             if (room is null)
             {
+                lock (_gate)
+                {
+                    _pendingInitialPanes.Remove(tile.PaneId);
+                    _statuses.Remove(tile.PaneId);
+                }
+
                 player.ShowOffline("房间已被移除");
                 return;
             }
@@ -231,7 +252,13 @@ public sealed class WorkspacePlayerManager : IDisposable
             }
             finally
             {
-                _parseGate.Release();
+                try
+                {
+                    _parseGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
 
             tile.Status = status;
@@ -242,6 +269,7 @@ public sealed class WorkspacePlayerManager : IDisposable
             {
                 lock (_gate)
                 {
+                    _pendingInitialPanes.Remove(tile.PaneId);
                     _statuses[tile.PaneId] = status;
                 }
 
@@ -253,6 +281,7 @@ public sealed class WorkspacePlayerManager : IDisposable
             int activeRoomCount;
             lock (_gate)
             {
+                _pendingInitialPanes.Remove(tile.PaneId);
                 _statuses[tile.PaneId] = status;
                 _dropBaselines.Remove(tile.PaneId);
                 _downgradedMaxHeights.Remove(tile.PaneId);
@@ -280,10 +309,22 @@ public sealed class WorkspacePlayerManager : IDisposable
         }
         catch (OperationCanceledException)
         {
-            // 切换方案/关闭窗格时的正常取消。
+            if (ct.IsCancellationRequested)
+            {
+                lock (_gate)
+                {
+                    _pendingInitialPanes.Remove(tile.PaneId);
+                }
+            }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!_disposed)
         {
+            lock (_gate)
+            {
+                _pendingInitialPanes.Remove(tile.PaneId);
+                _statuses.Remove(tile.PaneId);
+            }
+
             player.ShowFailed(ex.Message);
             tile.StateText = RoomStatusText.PlaybackFailed;
             tile.DetailText = ex.Message;
@@ -307,12 +348,13 @@ public sealed class WorkspacePlayerManager : IDisposable
     {
         var live = _statuses.Values.Count(status => status.IsLive && status.AvailableQualities.Count > 0);
         // 并发起播时，先拿到状态的窗格尚未等到其他窗格写回 _statuses；
-        // 把已注册句柄且尚未得出结果的在启窗格纳入下限，避免前几路先选高画质再二次重切。
+        // 把已预置句柄（_pendingInitialPanes）或正在起播（_starts）且尚未得出结果的窗格纳入下限，
+        // 不依赖真实 MpvPlayerView 初始 Offline 状态，避免前几路先选高画质再二次重切。
         var pending = 0;
-        foreach (var pair in _playerByPane)
+        foreach (var paneId in _playerByPane.Keys)
         {
-            if (!_statuses.ContainsKey(pair.Key)
-                && pair.Value.State is not PlayerState.Offline and not PlayerState.Failed)
+            if (!_statuses.ContainsKey(paneId)
+                && (_starts.ContainsKey(paneId) || _pendingInitialPanes.Contains(paneId)))
             {
                 pending++;
             }
@@ -828,6 +870,7 @@ public sealed class WorkspacePlayerManager : IDisposable
     {
         lock (_gate)
         {
+            _pendingInitialPanes.Remove(paneId);
             _autoCompactPanes.Remove(paneId);
             _downgradedMaxHeights.Remove(paneId);
             if (_starts.Remove(paneId, out var cts))
@@ -889,6 +932,7 @@ public sealed class WorkspacePlayerManager : IDisposable
         IWorkspacePlayer[] trackedPlayers;
         lock (_gate)
         {
+            _pendingInitialPanes.Clear();
             _autoCompactPanes.Clear();
             _downgradedMaxHeights.Clear();
             foreach (var cts in _starts.Values
@@ -987,6 +1031,7 @@ public sealed class WorkspacePlayerManager : IDisposable
             if (!_disposed && player.State == PlayerState.Playing)
             {
                 NotifyPlayerBecamePlaying(tile, player);
+                await ApplyQualityAsync(tile, player);
             }
         }
         catch (OperationCanceledException)

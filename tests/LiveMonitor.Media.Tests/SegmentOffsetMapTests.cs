@@ -168,6 +168,28 @@ public sealed class SegmentOffsetMapTests : IDisposable
         Assert.Equal(TimeSpan.FromSeconds(15), map.MapOffset(TimeSpan.FromSeconds(15)));
     }
 
+    [Fact]
+    public void Create_WhenStreamPtsOverlapTrimsSegmentAfterWallClockDelay_MapsSeamWithoutGapOrPiling()
+    {
+        // 第一段 [0..10s, pts 100..110]；第二段墙钟 12s 重连但 CDN 缓存从 pts 108.5 重发（时长 8s，裁掉 1.5s）。
+        // 合并后视频 0..16.5s 无丢帧，实时弹幕在 10.5s 与 12.5s 处均应一对一映射，不得被误判为空档或堆积在 10.0s。
+        var segments = new[]
+        {
+            new RecordedSegment("p1.mkv", TimeSpan.FromSeconds(10), 100.0, TimeSpan.Zero),
+            new RecordedSegment("p2.mkv", TimeSpan.FromSeconds(8), 108.5, TimeSpan.FromSeconds(12)),
+        };
+        var trims = SegmentOverlapPlanner.ComputeStartTrims(segments);
+        var map = SegmentOffsetMap.Create(segments, trims);
+
+        Assert.True(map.TryMapOffset(TimeSpan.FromSeconds(10.5), out var mappedDuringReconnect, out var gap1));
+        Assert.False(gap1);
+        Assert.Equal(10.5, mappedDuringReconnect.TotalSeconds, 3);
+
+        Assert.True(map.TryMapOffset(TimeSpan.FromSeconds(12.5), out var mappedAfterReconnect, out var gap2));
+        Assert.False(gap2);
+        Assert.Equal(12.5, mappedAfterReconnect.TotalSeconds, 3);
+    }
+
     // ---- sidecar 文件 ----
 
     [Fact]

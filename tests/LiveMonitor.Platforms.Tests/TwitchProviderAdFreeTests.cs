@@ -217,6 +217,26 @@ public sealed class TwitchProviderAdFreeTests
         Assert.Equal(new string?[] { "OAuth expired-oauth", null }, metaAuthHeaders);
     }
 
+    [Fact]
+    public async Task GetRoomStatus_YtDlpFallbackWithExpiredCookieFails_RetriesAnonymously()
+    {
+        var handler = new TestHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.InternalServerError));
+        var cookiesSeen = new List<string?>();
+        var runner = new CookieRecordingYtDlpRunner((_, cookie) =>
+        {
+            cookiesSeen.Add(cookie);
+            return cookie is not null
+                ? new YtDlpResult(1, string.Empty, "ERROR: Invalid OAuth cookie")
+                : new YtDlpResult(0, LiveJson, string.Empty);
+        });
+        var provider = new TwitchProvider(runner, CreateClient(handler));
+
+        var status = await provider.GetRoomStatusAsync("eslcs", "auth-token=expired-oauth");
+
+        Assert.True(status.IsLive);
+        Assert.Equal(new string?[] { "auth-token=expired-oauth", null }, cookiesSeen);
+    }
+
     private const string LiveJson = """
         {
           "title": "ESLCS 直播",
@@ -249,4 +269,10 @@ public sealed class TwitchProviderAdFreeTests
 
     private static string? HeaderValue(HttpRequestMessage request, string name)
         => request.Headers.TryGetValues(name, out var values) ? values.FirstOrDefault() : null;
+
+    private sealed class CookieRecordingYtDlpRunner(Func<string, string?, YtDlpResult> callback) : IYtDlpRunner
+    {
+        public Task<YtDlpResult> RunJsonAsync(string url, string? cookie, CancellationToken ct = default)
+            => Task.FromResult(callback(url, cookie));
+    }
 }

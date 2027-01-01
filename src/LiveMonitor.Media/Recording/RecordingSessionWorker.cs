@@ -556,7 +556,8 @@ internal sealed class RecordingSessionWorker
         UnsubscribeRecorder();
 
         Action<DateTimeOffset> anchor = anchorUtc => OnAnchor(recorder, anchorUtc);
-        Action<TimeSpan, long, double> progress = OnProgress;
+        Action<TimeSpan, long, double> progress = (duration, fileSizeBytes, bitrateKbps) =>
+            OnProgress(recorder, duration, fileSizeBytes, bitrateKbps);
         Action<int, string?> exited = (exitCode, stderrTail) => OnRecorderExited(recorder, exitCode, stderrTail);
 
         lock (_sync)
@@ -747,10 +748,15 @@ internal sealed class RecordingSessionWorker
         }
     }
 
-    private void OnProgress(TimeSpan duration, long fileSizeBytes, double bitrateKbps)
+    private void OnProgress(IFullStreamRecorder recorder, TimeSpan duration, long fileSizeBytes, double bitrateKbps)
     {
         lock (_sync)
         {
+            if (!ReferenceEquals(_subscribedRecorder, recorder))
+            {
+                return;
+            }
+
             _currentPartDuration = duration;
             _currentPartSize = fileSizeBytes;
             _lastBitrate = bitrateKbps;
@@ -985,6 +991,11 @@ internal sealed class RecordingSessionWorker
                 lock (_sync)
                 {
                     _currentPartAnchored = false;
+                    // 在挂载新录制器事件与启动前预先清掉上一次退出状态：
+                    // 既防止第 0 次失败留下的旧退出状态污染新分段，也避免在 StartAsync 返回后才清零而吞掉新分段「启动即退出」信号。
+                    _recorderExited = false;
+                    _exitCode = 0;
+                    _stderrTail = null;
                 }
 
                 SubscribeRecorder(recorder);
@@ -992,12 +1003,6 @@ internal sealed class RecordingSessionWorker
                 lock (_sync)
                 {
                     _recorder = recorder;
-                    // 新分段已真正起流：清掉上一次退出事件留下的状态。
-                    // 若把重置放在重试循环之外，第 0 次尝试失败时抛出的退出事件会一直保留，
-                    // 让下一轮监控把刚起流成功的新分段误判为「已退出」而立刻销毁重开。
-                    _recorderExited = false;
-                    _exitCode = 0;
-                    _stderrTail = null;
                     _partIndex = partNumber;
                     _partFailures = 0;
                     _lastProgressUtc = _context.Clock();
