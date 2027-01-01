@@ -30,7 +30,7 @@ LimoClip 是 Windows 桌面端的多平台直播**监控 + 录制 + 剪辑**工�
 | WebView 登录 | WebView2（临时用户目录，登录后采集 Cookie） |
 | 平台解析 | 各家 HTTP API + Jint（斗鱼签名、抖音 sign.js）；yt-dlp 作为 YouTube/Twitch 兜底 |
 | 插件签名 | Ed25519（BouncyCastle）+ SHA256 清单校验 |
-| 测试 | xUnit（5 套测试工程 + 1 个测试插件工程，当前共 3459 个用例） |
+| 测试 | xUnit（5 套测试工程 + 1 个测试插件工程，当前共 3488 个用例） |
 
 ### 平台支持矩阵
 
@@ -174,7 +174,7 @@ Program.Main
 ### 5.1 数据库与连接
 
 - SQLite 文件默认位于 `%LocalAppData%\LiveMonitor\livemonitor.db`。
-- 每个连接执行：`PRAGMA journal_mode = WAL`（库级一次）+ `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000`。
+- 每个连接执行：`PRAGMA journal_mode = WAL`（库级一次，建表与增量列迁移封装在同一事务内）+ `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL`（WAL 推荐同步级别，兼顾崩溃安全与高频写入吞吐）。
 - `LiveMonitorDatabase` 负责建表与基于 `PRAGMA user_version` 的增量迁移（当前版本 5；V0.6-A 新增 `LiveRooms.CustomHeadersJson`）；数据库结构变更必须走迁移并递增版本。
 - 访问封装：`SqliteValues` 统一读取可空值/时间；仓储实现类位于 `Repositories/`。
 
@@ -200,7 +200,7 @@ Program.Main
 | `LayoutProfileRepository` | 方案列表/加载/保存（含 Slots 全量替换）、自定义布局标记 |
 | `RecordingTargetRepository` | 自动录制开关、按房间查询/更新、输出目录 |
 | `RecordingSessionRepository` | 会话开始/更新进度/结束、历史分页查询、删除记录 |
-| `HighlightEventRepository` | 写入高能事件、按会话查询（`GetByRecordingSessionAsync`） |
+| `HighlightEventRepository` | 写入高能事件、按会话查询（`GetByRecordingSessionAsync`）、按截止时间清理未绑定录制场次的历史散落记录（`PruneUnboundOlderThanAsync`） |
 | `BlocklistRepository` | 关键词黑名单读写 |
 | `AppSettingsRepository` | 设置键值读写（`IAppSettingsRepository`）；JSON 值原样存储 |
 
@@ -368,7 +368,7 @@ Program.Main
 
 - 清流平台（`CustomStream`）没有弹幕服务：`DanmakuClientFactory.Create` 返回 `NullDanmakuClient` 空实现，`DanmakuManager` 不会建立弹幕会话，录制也不会创建 JSONL 文件。
 - `DanmakuManager`：单例服务，持有各平台弹幕工厂与 `DanmakuSessionHandle` 引用计数表。
-  - `InitializeAsync`：读取设置（是否开启过滤/高能检测参数）并启动清理任务；
+  - `InitializeAsync`：一次性清理超过 30 天且未绑定录制会话（`RecordingSessionId IS NULL`）的历史高能事件，读取设置（是否开启过滤/高能检测参数）并热更新现有会话；独轮车拦截用户去重采用带 FIFO 容量上限与单调累加基数的 `BoundedUniqueCounter`（全局上限 50,000、单句柄上限 20,000），避免长周期无人值守运行时内存无界增长；
   - `Acquire(platform, roomId)`：返回 `DanmakuSessionHandle`；监控窗格、录制、剪辑回放分别克隆句柄，最后一个句柄 Dispose 时才真正断开连接；
   - `ReloadSettingsAsync` / `UpdateHighlightRulesAsync` / `SetUnicycleEnabledAsync`：设置页变更后热更新过滤链与检测参数；
   - `GetRecentHighlightEventsAsync`：供 UI 展示最近高能事件。
@@ -428,9 +428,9 @@ Program.Main
 
 ### 9.2 剪辑与导出（Editing/）
 
-- `VideoProbeService`：ffprobe 读取时长/分辨率/帧率/编码/音轨；
-- `WaveformService`：把音轨解码为 PCM，按桶计算峰值/均值包络（`WaveformData`），并计算每桶弹幕密度（剪辑台「双波形」的数据来源）；结果缓存到本地（按文件大小+修改时间）；
-- `HardwareEncoderDetector`：探测 NVENC / QSV / AMF / CPU（libx264），返回可用编码器与推荐参数；
+- `VideoProbeService`：ffprobe/ffmpeg 读取时长/分辨率/帧率/编码/音轨（接入组合根 `ProcessJobGuard` 防孤儿进程）；
+- `WaveformService`：把音轨解码为 PCM（接入 `ProcessJobGuard`），按桶计算峰值/均值包络（`WaveformData`），并计算每桶弹幕密度（支持复用剪辑台已加载并经 `SegmentOffsetMap` 换算的内存弹幕集合，避免重复读取 `.jsonl`）；本地 `.wf.json` 缓存键同时纳入源视频与伴随 `.jsonl` 的长度及修改时间，并按最近修改时间保留最新 200 份缓存（`OpenAiCompatibleAsrProvider` 的 `.asr.json` 同样按 200 份上限淘汰）；
+- `HardwareEncoderDetector`：探测 NVENC / QSV / AMF / CPU（libx264，接入 `ProcessJobGuard`），返回可用编码器与推荐参数；
 - `ClipExporter`：两种导出模式——
   - **无损切割**：`-c copy`，从最近关键帧对齐，秒出、无画质损失（会向前对齐 1~3 秒）；
   - **硬编烧录**：按选择的编码器重编码，并将弹幕按时间轴烧录为画面叠加（`-vf ass=...`），产出「成品版」；
@@ -447,7 +447,7 @@ Program.Main
 - `DanmakuJsonlReader.ReadIncrementalAsync(path, fromByteOffset)`：`FileShare.ReadWrite` 打开正在写的 JSONL，按字节偏移增量读取；只在遇到完整换行时消费并推进偏移（半行留待下次），文件被截断/重建（offset > 长度）时从头重读；单次读取上限 16MB。
 - `ClipStudioViewModel` live 模式：选中录制中场次后进入「本地预览 + 实时刷新」——10s 定时 `TryGetLiveRecording` 同步进度；安全可剪上界始终钳在「已完成时长 − 安全余量」（分片尾部 cluster 可能尚未写完）；增量波形按 0.5s 桶追加、增量弹幕按偏移追加；`F5`/「同步最新进度」立即刷新并重载播放器；录制结束（`SessionCompleted`）自动切换为完整 MKV（保留当前选区与播放位置）。增量波形的提取窗口对齐（终点向下取整到 0.5s 桶网）、峰值拼接（多裁少补 0）与按已录时长分桶重建（峰值拷贝 + 弹幕密度归一化）等纯计算规则已抽到 `ViewModels/LiveWaveformLogic`，由 `LiveWaveformLogicTests` 覆盖（V0.7.5）。边录边剪会话状态（当前分片路径、实时已录进度、安全可剪截止、增量弹幕字节偏移、波形峰值游标与窗口推进、派生状态条文案）已抽到 `ViewModels/LiveClipSession`（纯状态模型，经 `Start`/`ApplyLatest`/`Reset` 变更），由 `LiveClipSessionTests` 覆盖；`ClipStudioViewModel` 只保留打开/同步/结束编排与属性通知（V0.7.5，5.3 Step A）。同步循环（10 秒自动同步、手动同步、增量弹幕、增量波形、高光刷新、状态与同步标志）已进一步抽到 `ViewModels/LiveSessionCoordinator`：定时器经 `ILiveSessionTimer` 抽象（生产 `DispatcherLiveSessionTimer`、测试 Fake），弹幕读取经 `IIncrementalDanmakuReader`（`DanmakuJsonlReaderAdapter` 转发 `DanmakuJsonlReader`），宿主边界为显式 `ILiveSessionSyncHost` 回调接口；暂停/停止自动同步、分段录制停止、录制结束切离线仍由 VM 回调执行，三档播放器重载策略（手动=重载、10 秒自动=不重载、安全截止变化=只更新时长/选区）保持不变；由 `LiveSessionCoordinatorTests` 覆盖顺序/重入/失败/周期（V0.7.5，5.3 Step B1）。打开 live 会话的编排（分段拒绝、分片存在性、弹幕文件存在性 `ResolveDanmakuPath`、分片探测失败兜底、每步 `IsLoadCurrent` 陈旧加载中止、失败文案与 busy 清理）进一步收进 `LiveSessionCoordinator.OpenAsync`，宿主边界为显式 `ILiveSessionOpenHost` 回调接口（视图模型负责字段写入、进入 live 模式、高光/波形初始化与播放器事件），`ClipStudioViewModel.OpenLiveSessionAsync` 只保留一行委托与嵌套 `LiveSessionOpenHost` 副作用实现；由 `LiveSessionCoordinatorOpenTests` 覆盖（V0.7.5，5.3 Step B2）。录制结束「切离线」编排（停止自动同步、记录结束瞬间的位置与选区、退出 live、读取最终场次、缺文件提示、打开离线文件与刷新列表、选区恢复门槛、恢复播放位置/时间轴、状态文案与异常映射、宿主释放后中止）进一步收进 `LiveSessionCoordinator.CompleteAsync`，宿主边界为显式 `ILiveSessionCompletionHost`（视图模型负责字段读取、离线打开、列表刷新与 UI 通知），`ClipStudioViewModel.OnLiveSessionCompletedAsync` 只保留一行委托与嵌套 `LiveSessionCompletionHost`；由 `LiveSessionCoordinatorCompleteTests` 覆盖（V0.7.5，5.3 Step C）。剪辑台本地预览的音量/静音由 `LocalClipPlayerView` 独立控制（`SetVolume`/`SetMute`/`ToggleMute`，0~100 经 `PlayerChromeLogic.ClampVolume` 钳制、静音只切 mpv `mute`，重建 context 时按当前值初始化），播控条滑杆直接调用，与直播窗格的全局音量互不影响（V0.7.6）。
 - `LocalClipPlayerView`：live 模式下对 mpv 设 `force-seekable=yes`，`ReloadAtPositionAsync` 以 `loadfile replace` + 精确 seek 重载已写文件；位置推进钳到安全上界（`safe − 100ms`），避免 seek 到尚未 flush 的尾部。位置推进/完成收口/安全上界的纯时间逻辑在 `Player/ClipPlaybackPositionLogic`（边录边剪 EOF 不当作完成、keep-open 末尾 80ms 主动收口、1ms 变化阈值），由 `Player/ClipPlaybackPositionLogicTests` 覆盖（V0.7.5）。播放状态机与守卫规则（已加载态判定、结束态重播/暂停/收尾守卫、`MpvEndFileReason`→动作分类、完成位置、倍速钳制、缺失文件与播放失败文案、解码准备提示）已抽到 `Player/ClipPlaybackStateLogic`，由 `Player/ClipPlaybackStateLogicTests` 覆盖；`LocalClipPlayerView` 只保留 mpv 句柄与事件换算（V0.7.5）。剪辑预览音量/静音为单独能力：`Volume`/`IsMuted`/`SetVolume`/`SetMute`/`ToggleMute` 直接写该独立 mpv context（`volume`/`mute` 属性，首次开声保证 `aid=auto`），重载/重建 context 时保持当前值（V0.7.6）。
-- `ClipTimelineControl`：自绘双波形 + 选区/播放头/高能标记的时间轴控件。布局与命中几何（缩放上下限、可见时长、视口起点钳制、时间↔像素换算、手柄/播放头/高能命中）在 `Controls/ClipTimelineGeometry`（`ClipTimelineGeometryTests` 覆盖）；缩放锚点与视口换算、缩放到选区、平移拖拽、入/出点手柄钳制、选区/播放头/视口状态收敛、波形包络采样、刻度步长与时间文本在 `Controls/ClipTimelineViewLogic`（`ClipTimelineViewLogicTests` 覆盖）；控件本身只保留属性、绘制与指针事件（V0.7.5）。
+- `ClipTimelineControl`：自绘双波形 + 选区/播放头/高能标记的时间轴控件。布局与命中几何（缩放上下限、可见时长、视口起点钳制、时间↔像素换算、手柄/播放头/高能命中）在 `Controls/ClipTimelineGeometry`（`ClipTimelineGeometryTests` 覆盖）；缩放锚点与视口换算、缩放到选区、平移拖拽、入/出点手柄钳制、选区/播放头/视口状态收敛、波形包络采样、刻度步长与时间文本在 `Controls/ClipTimelineViewLogic`（`ClipTimelineViewLogicTests` 覆盖）；静态底层（刻度线/文本、音频波形条 `StreamGeometry`、弹幕密度曲线填充与描边 `StreamGeometry`）按数据源、视口与控件尺寸指纹缓存在 `ClipTimelineViewLogic.CachedStaticLayers` 中，10Hz 播放头推进与入出点拖拽只重绘动态选区与游标层。
 
 ### 9.3 云端 ASR（Asr/）
 
@@ -472,7 +472,7 @@ Program.Main
 - **桌面级全屏**：F11 或顶栏「桌面全屏」按钮；记录进入前的 `WindowState`，进入 `WindowState.FullScreen` 并隐藏外壳，顶部提示仅在鼠标移到屏幕顶部（Y≤90）时出现；Esc 退出（自带 400ms 去抖避免重复触发）；
 - 侧栏：房间库搜索、分组药丸（`WrapPanel` 自动换行 + `ScrollViewer` 限高）、房间条目操作（编辑/删除/双击加入工作区）。
 - 工作区空闲底色：`DesignTokens.axaml` 的 `BrushBgWorkspace`（`#141A26`，与窗格黑底区分）用于工作区 Border 与自由画布；`MainWindow.Resources` 同时覆盖 Dock 主题的 `DockThemeBackgroundBrush`/`DockThemeControlBackgroundBrush`/`DockSurfaceWorkbenchBrush`/`DockSurfacePanelBrush`，保证平铺模式窗格间隙与无窗格区域同样显示该底色。
-- 侧栏开播状态：`MainWindowViewModel` 每 60s 独立轮询主库全部房间（`DispatcherTimer` + 信号量限并发 3、单房间 10s 超时），按 `PlatformType` 取 Provider、带 Cookie 调 `GetRoomStatusAsync`，结果写入 `_knownLiveStatus` 并刷新条目状态点；工作区窗格的实时状态仍由播放器状态同步，两条来源合并后显示，未查询到历史状态的房间保持灰色「状态未知」。顶栏一体化自绘标题栏：空白区域按住拖动窗口、双击最大化/还原，事件源命中按钮/下拉框/输入框等交互控件时直接放行（`IsTopBarInteractiveSource`），避免吞掉首次点击。
+- 侧栏开播状态：`MainWindowViewModel` 每 60s 独立轮询主库全部房间（`DispatcherTimer` + 信号量限并发 3、单房间 10s 超时）；对正在后台录制、工作区正在播放或命中 `WorkspacePlayerManager` 25 秒新鲜状态缓存的房间，经 `IRoomCatalogHost.TryGetActiveLiveStatus` 直接复用已知状态，跳过信号量争用与远端平台 API / `yt-dlp` 调用；其余房间按 `PlatformType` 取 Provider、带 Cookie 调 `GetRoomStatusAsync`，结果写入 `_knownLiveStatus` 并刷新条目状态点。顶栏一体化自绘标题栏：空白区域按住拖动窗口、双击最大化/还原，事件源命中按钮/下拉框/输入框等交互控件时直接放行（`IsTopBarInteractiveSource`），避免吞掉首次点击。
 
 ### 10.2 布局系统（Dock）
 
@@ -488,12 +488,12 @@ Program.Main
   - 主副屏按钮：`ApplyHeroLayoutAsync` → `CreateHeroAndSideColumn` 重建 + 记忆 `IsHeroLayout`（模式文本、底栏房间数展示不同）；
   - 拖拽/分割条变化 → `SetCustomLayout(true)`（`LayoutModeText` 显示「自定义比例 / 主副屏 · 自定义」），保存/恢复快照 `Capture/RestoreCustomLayoutAsync`；
   - 窗格增删（双击房间、关闭窗格）与 `AppendPaneAsync`；关闭窗格：自由布局删除文档 placement，Dock 宿主（自动/主副屏/自定义）统一整树重建后起播，避免播放器控件被新旧 `ContentPresenter` 同时引用导致闪退（见 §10.4「移出窗格」）。
-- `MainWindowViewModel` 职责拆分（阶段五）：主 VM 从 2865 行降至约 2355 行，保留窗口级命令（工作区/录制中心/剪辑台切换）、`IsFreeformMode` 与自由画布协调、Dock 序列化/布局跟踪、自定义比例快照、焦点/全屏/主静音、弹幕订阅、健康监控与 `DisposePlayers`/`Dispose` 编排；内部协作类 `RoomCatalogCoordinator`（主库增删与选中）、`HealthSummaryCoordinator`（平台健康/资源摘要）、`WorkspaceLayoutCoordinator`（布局差量应用）承担无 UI 的状态编排；`RoomCatalogViewModel`（房间集合/筛选/分组/开播轮询）与 `WorkspaceLayoutProfileViewModel`（方案档案/保存另存/切换 dirty）承接原主 VM 的绑定面，窗口级副作用经 `IRoomCatalogHost`/`IWorkspaceLayoutProfileHost` 回调主 VM；`SystemStatusBarViewModel`/`HighlightFeedViewModel` 为只读子面板（状态栏、高亮事件流），`MainWindow.axaml` 对其使用局部 `x:CompileBindings="True"` + `x:DataType` 编译期绑定。 方案切换完成后的状态栏文案（原地保留 / 结构重建 / 差集变化 / 首次载入四类分支）已抽到 `ViewModels/LayoutLoadStatusLogic`（由 `LayoutLoadStatusLogicTests` 覆盖），`MainWindowViewModel` 只负责传入计数与结果（V0.7.5）。状态栏其余文案（自由布局开关与提示、录制引擎/录制中心/剪辑台初始化失败、进入与打开剪辑台、工作区未初始化与房间不存在、添加房间、两类自适应结果、自定义比例恢复档案名、移出房间保留比例、重连中、主副屏布局不足 3 路提示与切换结果、停止录制成功与失败取消删除）也集中在 `ViewModels/MainWindowStatusText`（V0.7.5）。
+- `Desktop/ViewModels/` 领域目录与 `MainWindowViewModel` 职责拆分：视图模型文件按领域归档为 `Workspace/`、`Recording/`、`ClipStudio/`、`Settings/` 四组子目录（根目录仅保留跨领域通用格式化类 `PlatformBadgeFormat` 与 `TimeCodeFormat`，统一保持 `namespace LiveMonitor.Desktop.ViewModels;`）。`MainWindowViewModel`（约 2410 行）保留窗口级命令（工作区/录制中心/剪辑台切换）、`IsFreeformMode` 与自由画布协调、Dock 序列化/布局跟踪、自定义比例快照、弹幕订阅、健康监控与 `DisposePlayers`/`Dispose` 编排；焦点全屏浮层（独立 `MpvPlayerView`、后台暂停/静音快照、按停留时长分级追实时恢复）与顶栏全局静音状态机抽至 `Workspace/WorkspaceFocusMuteCoordinator`（经 `IWorkspaceFocusMuteHost` 回调主 VM）；内部协作类 `RoomCatalogCoordinator`、`HealthSummaryCoordinator`、`WorkspaceLayoutCoordinator` 承担无 UI 的状态编排；`RoomCatalogViewModel` 与 `WorkspaceLayoutProfileViewModel` 承接主库与方案绑定面，经 `IRoomCatalogHost`/`IWorkspaceLayoutProfileHost` 回调主 VM；`SystemStatusBarViewModel`/`HighlightFeedViewModel` 为只读子面板，`MainWindow.axaml` 对其使用局部 `x:CompileBindings="True"` + `x:DataType` 编译期绑定。方案切换与窗口状态栏文案分别集中在 `Workspace/LayoutLoadStatusLogic` 与 `Workspace/MainWindowStatusText`。
 
 ### 10.3 播放器与监控
 
 - `WorkspacePlayerManager`：监控侧核心服务——
-  - `StartAsync(tile)`：解析房间 → 取 Cookie → `provider.GetRoomStatusAsync` → 更新窗格标题/状态 → `QualityPolicy.Choose` 选画质（紧凑尺寸下分辨率上限 480p）→ `player.PlayAsync(quality)` → 挂弹幕会话；起播与切档时的紧凑帧率由 `AdaptiveQualityPolicy` 当前状态决定（默认保持源帧率）；自定义清流会调用 `player.SetDanmakuEnabled(false)` 隐藏窗格弹幕开关；
+  - `StartAsync(tile)`：解析房间 → 取 Cookie → 优先复用 25 秒 TTL 内的 `RoomStatus` 内存缓存（键包含 `(LiveRoomId, RawUrl, Cookie)`，避免平铺 ↔ 自由画布切换或同房间重排时重复触发远端 API / `yt-dlp`；若缓存流地址在 `PlayAsync` 时过期报错则透明失效缓存并重拉新流，手动刷新 `RefreshTileAsync`、重连退避与清流换链也会显式失效缓存）→ 更新窗格标题/状态 → `QualityPolicy.Choose` 选画质（紧凑尺寸下分辨率上限 480p）→ `player.PlayAsync(quality)` → 挂弹幕会话；起播与切档时的紧凑帧率由 `AdaptiveQualityPolicy` 当前状态决定（默认保持源帧率）；自定义清流会调用 `player.SetDanmakuEnabled(false)` 隐藏窗格弹幕开关；
   - 失败处理：`PlayerReconnectPolicy`（3s/10s/30s 退避，最多 3 次）→ 60s 失败复检；主播离线时定时轮询（60s）；
 - 自动降档守护（V0.7.5）：每轮巡检按采样窗口换算丢帧率（帧率缺失/异常按 30 兜底），连续 3 个坏周期（丢帧率 > 5%）后降到当前档位之下最高可用画质（同高度优先高帧率），切档失败退到 15fps 紧凑模式；纯规则在 Services/DropGuardPolicy，由 DropGuardPolicyTests 覆盖，管理器只保留巡检节奏与切档副作用。
 - 自适应画质（V0.7.6）：不再按布局尺寸/路数静态把窗格压到 15fps。2 秒巡检节拍读取状态栏 GPU 采样（`GpuLoadSnapshot`：nvidia-smi 利用率/解码占用），`AdaptiveQualityPolicy` 分档——利用率 ≥85% 或解码 ≥80% 为压力、利用率 ≤60% 且解码 ≤55% 为健康、无采样（非 N 卡/无 nvidia-smi）为 Unknown（只保留逐窗格丢帧守护，不主动压帧率）；连续 2 个压力周期（约 4 秒）给全部在播窗格开紧凑（15fps），进入紧凑后仍连续压力 3 个周期再各降一档画质；连续健康 15 个周期（约 30 秒）解除紧凑并按当前布局尺寸把画质升回策略目标；上下阈值分开避免抖动，纯规则在 Services/AdaptiveQualityPolicy，由 AdaptiveQualityPolicyTests 覆盖。
@@ -501,7 +501,7 @@ Program.Main
   - 焦点模式：双击窗格进入单窗格全屏（`IsFocused` + 静音策略 + 恢复原布局）、Esc 退出；进入焦点时按 `FullscreenRenderPolicy` 隐藏 Dock/自由画布两个宿主、清空各窗格弹幕叠层并暂停向工作区窗格推送弹幕（只推焦点浮层），避免浮层与后台工作区双重渲染导致弹幕掉帧（V0.7.7）；同时暂停后台窗格播放器（`IWorkspacePlayer.SetPaused`，仅保留焦点浮层解码）释放 GPU/合成器资源，退出时按 `FocusResumePolicy` 分级追实时（`<5s` 直接取消暂停、`5–60s` 并发 `ReloadLiveEdgeAsync` 复拉当前清晰度并失败自动回退、`≥60s` 并发 `RefreshTileAsync` 重解析地址），用户原本手动暂停的窗格保持暂停；沉浸模式空闲隐藏逻辑不变；工作区切方案与画布切回统一并发起播并在 `CountActiveRoomsLocked` 计入在启路数下限；
   - 锚点/未开播文字与状态同步：`SetDanmakuEnabled` 控制清流弹幕按钮显隐；
   - 底部控制条：音量/静音、弹幕开关、紧凑模式，以及 V0.7 新增的「暂停/继续」（`TogglePause`，同步 mpv `pause` 属性并切换 ⏸/▶ 图标）与「刷新播放」（`RequestRefresh` → `RefreshRequested` → `WorkspacePlayerManager.RefreshTileAsync`，清空退避/离线计时器后立即重新解析地址并起播）；刷新按钮图标使用 `Icons.axaml` 的 `IconRefresh` PathIcon（矢量绘制，避免字体码点被裁切）。
-- 播放器句柄创建/复用/销毁归属：上层只依赖 `IWorkspacePlayer` 契约（通过 `View` 取回挂载控件），`WorkspacePlayerManager` 用可注入工厂（默认 `static () => new MpvPlayerView()`）独占创建句柄；`EnsurePlayer` 按窗格复用或创建，`TransferPlayer` 让新句柄经 `IWorkspacePlayer.TryAdoptSessionFrom` 接管旧 mpv 会话（具体类型校验收敛在实现内，迁移失败时释放新句柄并保持旧窗格不变）；销毁统一走 `RemovePlayer`（停止轮询/重试 → 清空 `PlayerView` → Dispose），由 `MainWindowViewModel` 在窗格移除、方案差集销毁、拖拽换位与 `DisposePlayers` 中调用；`Stop` 只停止播放与跟踪（自由画布切换等仍需复用句柄的场景），`Dispose` 兜底释放仍被跟踪的句柄（幂等）。可回放 seek（进度条/seek 轮询计时器）是播放器视图内部 chrome，不纳入契约；其探测值换算（可回放判定）、滑块增量阈值、拖动防抖后的 seek 目标格式与时间文本已抽到 `Player/ReplaySeekLogic`，由 `Player/ReplaySeekLogicTests` 覆盖，视图只保留计时器与控件写回（V0.7.5）。同一逻辑用 duration 连续增长识别直播源：直播进度条固定在最右端避免探测回写抖动（PotPlayer 行为），向左拖动回看后跟随播放位置，追回直播边缘 ±5s 内重新固定；VOD 行为不变，进度条提示文案按直播/回放切换。
+- 播放器句柄创建/复用/销毁归属：上层只依赖 `IWorkspacePlayer` 契约（通过 `View` 取回挂载控件），`WorkspacePlayerManager` 用可注入工厂（默认 `static () => new MpvPlayerView()`）独占创建句柄；`EnsurePlayer` 按窗格复用或创建；由于跨视觉树搬运已挂载的 OpenGL `MpvPlayerView` 会触发 `MPV_ERROR_VO_INIT_FAILED`，拓扑重建与宿主切换统一销毁旧控件并配合 25 秒 `RoomStatus` 缓存快速并发重建；销毁统一走 `RemovePlayer`（停止轮询/重试 → 清空 `PlayerView` → Dispose），由 `MainWindowViewModel` 在窗格移除、方案差集销毁、拖拽换位与 `DisposePlayers` 中调用；`Stop` 只停止播放与跟踪，`Dispose` 兜底释放仍被跟踪的句柄（幂等）。可回放 seek（进度条/seek 轮询计时器）是播放器视图内部 chrome，不纳入契约；其探测值换算（可回放判定）、滑块增量阈值、拖动防抖后的 seek 目标格式与时间文本已抽到 `Player/ReplaySeekLogic`，由 `Player/ReplaySeekLogicTests` 覆盖，视图只保留计时器与控件写回（V0.7.5）。同一逻辑用 duration 连续增长识别直播源：直播进度条固定在最右端避免探测回写抖动（PotPlayer 行为），向左拖动回看后跟随播放位置，追回直播边缘 ±5s 内重新固定；VOD 行为不变，进度条提示文案按直播/回放切换。
 - `QualityPolicy`：按 Height/Fps 降序；大窗/焦点取最高；布局紧凑（小窗/多路）时分辨率上限 480p；普通窗口优先 ≤720p，取第一个满足者。帧率不在此处静态压缩——是否压到 15fps 由 `AdaptiveQualityPolicy` 按 GPU 负载自适应（默认保持源帧率）。
 - `MpvPlayerView`（libmpv 封装）：
   - 初始化选项：`hwdec=auto-safe`、`vo=libmpv`、`gpu-api=opengl`、`cache=yes`、`demuxer-max-bytes`（按分辨率 3M/4M/8M）、`network-timeout=10`、`audio-buffer=0.8`、`audio-stream-silence=yes`、关闭 OSC/默认快捷键（键位由应用处理）；
@@ -509,7 +509,7 @@ Program.Main
   - 状态机：`Loading → Playing → Offline/Reconnecting/Failed`；EOF/中断 → `Reconnecting` + 触发 `ReconnectRequested`（UI 显示「直播流中断，正在自动重连…」，而不是「未开播」）；
   - 健康指标：`demuxer-cache-time`、丢帧/解码速率、`container-fps`（解码器实际收到的源帧率，不是渲染帧率）等经 `PlayerHealthMetrics` 上报聚合状态栏；mpv property → `PlayerHealthMetrics` 的采样规则（container-fps 优先、estimated-vf-fps 兜底、缺省归 0、hwdec-current 空/`no` 视为软解）已抽到 `Player/PlayerHealthSampling`（由 `PlayerHealthSamplingTests` 覆盖）；窗格右上角的常驻健康角标已按用户反馈移除（V0.7.1），避免与底栏画质文案的 fps 口径混淆；
   - 底栏画质文案：`PlayerQualityText.Format` 先只显示档位名，拿到 `container-fps` 后补成「1080P · 60fps」；不再显示平台元数据里猜出来的 fps（B 站解析不到高帧率时一律兜底 30，会与实测冲突）；
-  - 音频表：通过 FFmpeg `af=astats` 输出到命名管道（`audio-meter`），`AudioLevelMeter` 读取显示；其中 filter 字符串转义、日志尾部 RMS 解析、dB→0~1 映射与表针上升/下降平滑等纯逻辑已抽到 `Player/AudioMeterLogic`（由 `AudioMeterLogicTests` 覆盖），`MpvPlayerView` 仅保留文件读取与 120ms 采样定时器。
+  - 音频表：通过 libmpv 带标签滤镜 `@meter:lavfi=[astats=metadata=1:reset=5:measure_perchannel=none:measure_overall=RMS_level]` 在进程内存中直接读取 `af-metadata/meter/lavfi.astats.Overall.RMS_level` 属性（兜底解析 `af-metadata/meter` JSON），零临时文件落盘；静音、暂停、非播放态或控件隐藏时自动跳过采样；dB 解析、dB→0~1 映射与表针上升/下降平滑等纯逻辑位于 `Player/AudioMeterLogic`（由 `AudioMeterLogicTests` 覆盖），启动阶段顺带清理旧版遗留 `meter-*.txt` 文件。
   - 窗格控制条/图层 chrome：静音图标与提示（开声/静音）、紧凑档位文案（15fps/60fps）与同屏并发上限、弹幕层可见性（总闸 ∧ 窗格开关）、音量 0~100 钳制等纯规则已抽到 `Player/PlayerChromeLogic`（由 `Player/PlayerChromeLogicTests` 覆盖），视图只负责套用结果（V0.7.5）。
   - 播放器路径解析：CA 证书查找顺序（`LIVEMONITOR_CA_FILE` → 程序目录 `cacert.crt` → `cacert.pem`）与音量表输出目录选择（`%LocalAppData%\LiveMonitor\audio-meter`，LocalAppData 不可用时回退程序目录）已抽到 `Player/PlayerPathResolver`（由 `PlayerPathResolverTests` 覆盖），视图只保留目录创建与文件读取（V0.7.5）。
 - `MpvVideoView`：libmpv 渲染目标控件（OpenGL 纹理），尺寸变化触发重绘；`PlayerSmokeWindow` 为无 UI 冒烟用窗口。
@@ -527,7 +527,7 @@ Program.Main
 ### 10.5 系统指标与状态栏
 
 - `SystemMetricsService`：定时采样 CPU/GPU/内存与窗口 FPS（通过 `MpvPlayerView` 健康指标），状态栏显示「多路并发、解码状态、GPU/CPU 占用、网络延迟」。
-- GPU 指标：nvidia-smi CSV 输出解析（首行四列、`N/A`/`[N/A]`/非数字视为缺失、字段不足或空输出不可用）与 GPU/解码/编码/显存文本、进度条值等展示规则已抽到 `Services/GpuMetricsLogic`，由 `GpuMetricsLogicTests` 覆盖；进程启动、2 秒轮询与 UI 线程派发仍留在服务内（V0.7.5）。
+- GPU 指标：采用单个常驻 `nvidia-smi --loop-ms=2000` 子进程流式读取 CSV 输出并挂入 `ProcessJobGuard` 防孤儿进程；非 N 卡、`nvidia-smi` 缺失或无有效输出时立即熔断停止拉起子进程，只保留轻量内存采样。CSV 解析与展示规则位于 `Services/GpuMetricsLogic`（`GpuMetricsLogicTests` 与 `SystemMetricsServiceTests` 覆盖）。
 - 顶栏布局按钮：`一键自适应排布`、`主副屏布局`、`自由布局`、`画中画预设`、`桌面全屏`、`恢复比例`（仅自定义布局时可见）；右侧为平台健康状态、主静音、布局模式文本（自动适配/自定义比例/主副屏/自由布局）。
 
 ### 10.6 自由画布布局（V0.7）
@@ -610,17 +610,17 @@ dotnet build LiveMonitor.sln --no-restore
 - 工程目标框架：`Data`、`Media`、`Desktop` 为 `net8.0-windows`，其余类库为 `net8.0`；测试工程对应同目标框架（`Data`/`Media`/`Desktop` 测试为 `net8.0-windows`，`Platforms`/`Danmaku` 测试为 `net8.0`）。
 - 需要 `tools/` 下的 ffmpeg/mpv 才能运行应用（`scripts/fetch-tools.ps1` 自动下载并校验）。
 
-### 13.2 测试（当前 3459 个用例）
+### 13.2 测试（当前 3488 个用例）
 
 | 测试工程 | 覆盖范围 | 用例数 |
 | --- | --- | --- |
-| `tests/LiveMonitor.Data.Tests` | 数据库/仓储/凭据（DPAPI）、清流请求头迁移 | 38 |
+| `tests/LiveMonitor.Data.Tests` | 数据库/仓储/凭据（DPAPI）、清流请求头迁移、未绑定历史高能事件过期清理 | 39 |
 | `tests/LiveMonitor.Platforms.Tests` | 六平台解析/API/弹幕协议（含全平台拉流/弹幕过期 Cookie 自动降级匿名）、插件信任与热更新、镜像回退、自定义清流 Provider、斗鱼流接缝与 EOF/登录超时、抖音帧接缝与心跳断线通知、弹幕重连退避、B 站/Twitch/虎牙/斗鱼响应解析、插件版本比较与解析 | 909 |
-| `tests/LiveMonitor.Danmaku.Tests` | 过滤器、高能检测、会话管理、重连/释放竞态（含后台断连任务跟踪等待）、断线退避策略（`DanmakuReconnectPolicy`） | 126 |
-| `tests/LiveMonitor.Media.Tests` | 录制状态机与并发收尾（含在途合并等待与启动门闩）、轮询器与会话工作器（含首帧锚定基准对齐、续段秒退防吞没、弹幕句柄退订与 `_jsonl` 原子关闭）、立即开播探测、分段合并（含探测管道超时、残缺单分片重封装与流内 PTS 兜底去重）、分片预检与降级重试、合并失败后按分片重试合并、合并时间轴映射 sidecar（含 `TryMapOffset` 空档判定与波形弹幕密度换算）、剪辑导出、波形、增量波形/增量弹幕读取、ASR 响应解析与按句拆分、FFmpeg 参数协议分支 | 322 |
-| `tests/LiveMonitor.Desktop.Tests` | ViewModel（主窗口/房间目录/布局方案/状态栏/高亮/录制中心/剪辑台与 ASR/导出/设置页）、Dock/自由画布布局与宿主切换防重入（`WorkspaceHostSwitchGuard`）、时间轴几何与选区规则、播放器管理器（`WorkspacePlayerManager` 并发起播在启路数下限、丢帧/自适应降档保护与 `ReloadLiveEdgeAsync`）、播放器代际加载与派发守卫（`PlayerLoadCycle`）、回放 seek/音量表/流选项映射、主窗口快捷键规则（`MainWindowShortcutLogic`）、全局静音与焦点全屏正交快照、窗格退订、边录边剪同步编排（`LiveSessionCoordinator`，含前 5s 安全上界与高能 ASR 保留）、跳段弹幕过滤、焦点全屏渲染不变式与退出分级追实时重入恢复（`FocusResumePolicy`/`FocusRenderInvariantTests`） | 2064 |
+| `tests/LiveMonitor.Danmaku.Tests` | 过滤器、高能检测、会话管理、重连/释放竞态（含后台断连任务跟踪等待）、断线退避策略（`DanmakuReconnectPolicy`）、有界 FIFO 独轮车去重计数器（`BoundedUniqueCounter`） | 128 |
+| `tests/LiveMonitor.Media.Tests` | 录制状态机与并发收尾（含在途合并等待与启动门闩）、轮询器与会话工作器（含首帧锚定基准对齐、续段秒退防吞没、弹幕句柄退订与 `_jsonl` 原子关闭）、立即开播探测、分段合并（含探测管道超时、残缺单分片重封装与流内 PTS 兜底去重）、分片预检与降级重试、合并失败后按分片重试合并、合并时间轴映射 sidecar（含 `TryMapOffset` 空档判定与波形弹幕密度换算）、剪辑导出、波形（含预加载弹幕复用、伴随弹幕缓存指纹与 200 文件淘汰）、增量波形/增量弹幕读取、ASR 响应解析与按句拆分、FFmpeg 参数协议分支 | 325 |
+| `tests/LiveMonitor.Desktop.Tests` | ViewModel（主窗口/焦点与全局静音协调器 `WorkspaceFocusMuteCoordinator`/房间目录活跃态跳过远端轮询/布局方案/状态栏/高亮/录制中心/剪辑台与 ASR/导出/设置页）、Dock/自由画布布局与宿主切换防重入（`WorkspaceHostSwitchGuard`）、时间轴几何/静态图层缓存指纹与选区规则、播放器管理器（`WorkspacePlayerManager` 25s 状态缓存与失效重试、并发起播在启路数下限、丢帧/自适应降档保护与 `ReloadLiveEdgeAsync`）、播放器代际加载与派发守卫（`PlayerLoadCycle`）、纯内存 `af-metadata` 音量表/回放 seek/流选项映射、常驻 `nvidia-smi` 采样与熔断（`SystemMetricsServiceTests`）、主窗口快捷键规则（`MainWindowShortcutLogic`）、边录边剪同步编排（`LiveSessionCoordinator`）、焦点全屏渲染不变式与退出分级追实时重入恢复（`FocusResumePolicy`/`FocusRenderInvariantTests`） | 2087 |
 
-合计 **3459** 个用例，五套全部通过（0 失败 0 跳过）。
+合计 **3488** 个用例，五套全部通过（0 失败 0 跳过）。
 
 人工冒烟按 `docs/qa-smoke-checklist.md` 的「按改动面」清单选择执行（PR 模板已内嵌勾选项）；UI 合成、GPU 负载与原生渲染行为无法 headless 覆盖，依赖该清单补充。
 

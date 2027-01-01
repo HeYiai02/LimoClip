@@ -5,9 +5,8 @@
 ## 一句话现状
 
 - 工作区 **`E:\code\limoclip`**（2026-12-03 从 `E:\code\liveSurveilance` 迁移，原目录仅作只读备份），当前分支 `main`（基于 `v0.8.0` `15bfe7e` 含后续全量复核补丁）。
-- 深度 Code Review 清单的 **PR1（8 项 P0）**、**PR2（12 项 P1）**、**6 平台过期 Cookie 自动降级修复**、**PR3（`3.1`–`3.8` 全部 + `3.9` 重命名）**、**工作区并发起播（`ce78073`）与退出焦点分级并发追实时（`8e593e9`）** 及 **`8788aaf..v0.8.0` 全量复核检出的 14 项补丁（H-1~H-8 + M-1~M-6）** 已全部完成，Release 全量构建 0 错误、五套全量测试 **3459 / 3459 通过**（Danmaku 126、Platforms 909、Media 322、Data 38、Desktop 2064）。
-- 唯一未执行的条目为 `3.9` 可选的 `Desktop/ViewModels/` 59 文件目录整理（按默认范围跳过）。
-- 下一步：按真机冒烟清单验收桌面 UI 交互项后提交本次复核补丁。
+- 深度 Code Review 清单的 **PR1（8 项 P0）**、**PR2（12 项 P1）**、**6 平台过期 Cookie 自动降级修复**、**PR3（`3.1`–`3.9` 全部，含 `Desktop/ViewModels/` 四组领域目录归档）**、**工作区并发起播（`ce78073`）与退出焦点分级并发追实时（`8e593e9`）**、**`8788aaf..v0.8.0` 全量复核检出的 14 项补丁（H-1~H-8 + M-1~M-6）** 以及 **运行期资源/结构与单测提速优化** 已全部完成，Release 全量构建 0 错误、五套全量测试 **3488 / 3488 通过**（Danmaku 128、Platforms 909、Media 325、Data 39、Desktop 2087；`Desktop.Tests` 由 ~123s 降至 ~23s）。
+- 下一步：保持本地分支清洁，按需推送远端或进入下一版本开发。
 
 ## 先用 3 条命令确认现状
 
@@ -15,7 +14,7 @@
 # 构建（本机没有全局 dotnet，统一走仓库内便携 SDK）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 build LiveMonitor.sln -c Release --no-restore
 
-# 全量测试（约 1.5 分钟，期望 3459 通过 / 0 失败）
+# 全量测试（五套并行约 30 秒，期望 3488 通过 / 0 失败）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 test LiveMonitor.sln -c Release --no-build
 
 # 核对工作区改动量（应无 CRLF churn）
@@ -101,7 +100,7 @@ git diff --ignore-cr-at-eol --stat
 | 3.6 | `ae7b2e8` | `ClipStudioViewModel` 的 `SetInFromPosition`/`SetOutFromPosition`/`JumpToHighlight` 对齐 `ClipSelectionLogic.UpperBound`；`LiveSessionSyncHost.ApplyProgress` 在初期 `_outPoint == 0` 且首次建立安全区时自动展开选区为 `[0, SafeClipDuration]` | `ClipStudioViewModelTests`（+2） |
 | 3.7 | `2f74e2c` | 抽离 `MainWindowShortcutLogic`；`MainWindow.axaml.cs` 在剪辑台拦截侧栏按钮、改用 `RoutingStrategies.Tunnel` 监听窗口键盘事件并过滤 `Ctrl/Alt/Meta` 与 `TextBox/ComboBox/Slider`、`OnSettings` 将 `ApplyDanmakuMasterSettingAsync` 纳入 `try/catch` | `MainWindowShortcutLogicTests`（+18） |
 | 3.8 | `f6d55ac` | `.github/workflows/ci.yml` 的 `tools` 缓存键纳入 `tools/cacert.crt`，测试日志改为 `--logger trx` 避免多工程 `.trx` 同名覆盖 | CI 工作流配置检查 |
-| 3.9 | `068fe5c` | 将 `ReconnectPolicy` 及对应测试/文档引用重命名为 `PlayerReconnectPolicy`；跳过可选的 `Desktop/ViewModels/` 59 文件目录整理 | 全量测试回归 |
+| 3.9 | `068fe5c` / `882f882` | 将 `ReconnectPolicy` 及对应测试/文档引用重命名为 `PlayerReconnectPolicy`；将 `Desktop/ViewModels/` 下 58 个领域文件按 `ClipStudio/`、`Recording/`、`Settings/`、`Workspace/` 归档（保持 `namespace LiveMonitor.Desktop.ViewModels;` 不变） | 全量测试回归 |
 
 ## v0.8.0 新增特性与 `8788aaf..v0.8.0` 复核补丁明细
 
@@ -112,4 +111,5 @@ git diff --ignore-cr-at-eol --stat
 | 录制、合并与离线波形密度加固（H-5 + M-1/M-3/M-4） | `RecordingSessionWorker.TryStartNextPartAsync` 在挂载事件前清零 `_recorderExited` 避免吞掉新分段秒退信号，`OnProgress` 补实例守卫；`FfmpegSegmentMerger` 为时长探测补动态超时并对非零退出的残缺单分片强制走重封装；PTS 重叠裁剪对齐 `SegmentOffsetMap` 起点且 `WaveformService` 弹幕密度接入 `.offsets.json`；`RecordingManager.DisposeAsync` 等待在途 `RetryMergeAsync` 与 `_startGate` | `RecordingSessionWorkerTests`、`SegmentMergerTests`、`SegmentOverlapPlannerTests`、`SegmentOffsetMapTests`、`WaveformServiceTests`、`RecordingManagerTests` |
 | 播放器代际派发守卫与剪辑台边界（H-4/H-6/H-7 + M-2） | `PlayerLoadCycle` 增加 `PendingDispatched`（`MarkDispatched`）并在 `CancelPending` 递增代际号；`ClipPlaybackStateLogic.ClassifyEnd` 支持重载期间报错唤醒等待任务并在 live 模式忽略 EOF；`ClipSelectionLogic.UpperBound` 在 live 未建安全区时严格钳到 `0` 并支持真实 `0 < t <= 5s` 自动展开；边录边剪同步保留高能卡片 ASR 结果，分段停止后录制完成自动切入完整录像 | `PlayerLoadCycleTests`、`ClipPlaybackStateLogicTests`、`ClipSelectionLogicTests`、`ClipStudioViewModelTests` |
 | 六平台过期 Cookie 降级跨层补齐（H-8） | `BilibiliDanmakuClient` / `BilibiliProvider` 填充 `HttpRequestException.StatusCode` 并支持拉流侧匿名降级；`HuyaApiClient` 传回 `EffectiveCookie` 使降级后拉流头与弹幕不再带失效 Cookie；补齐 `YouTubeProvider`、`DouyuApiClient`（`betard`）、`TwitchProvider`（`yt-dlp` 兜底）匿名重试；`DouyinApiClient` 默认禁用 `CookieContainer` | 6 平台测试集（+7） |
-| 发布脚本与文档同步（`15bfe7e` + M-6） | `dev-dotnet.ps1` 改用 `$args` 透传短参数且仅在仓内存在 `.nuget\packages` 时覆盖 `NUGET_PACKAGES`；`package-release.ps1` 接入便携 SDK 并更新默认版本与 `+build` 元数据切分 | 全量 3459 测试回归 |
+| 发布脚本与文档同步（`15bfe7e` + M-6） | `dev-dotnet.ps1` 改用 `$args` 透传短参数且仅在仓内存在 `.nuget\packages` 时覆盖 `NUGET_PACKAGES`；`package-release.ps1` 接入便携 SDK 并更新默认版本与 `+build` 元数据切分 | 全量 3488 测试回归 |
+| 运行期长周期优化与架构提速 | `WorkspacePlayerManager` 25s `RoomStatus` 缓存与失效重试、`RoomCatalogViewModel` 跳过在播/在录房间远端轮询并移除死代码 `TransferPlayer`；`MpvPlayerView` 切换为纯内存 `af-metadata/meter` 音频电平采样（零 `meter-*.txt` 落盘）；`SystemMetricsService` 切换为单常驻 `nvidia-smi --loop-ms=2000` 进程 + `ProcessJobGuard` 与无卡熔断；剪辑台复用内存已加载弹幕生成波形密度、缓存指纹纳入 `.jsonl` 元数据、`.wf.json`/`.asr.json` 200 文件淘汰、补齐 `ProcessJobGuard` 并增加 `ClipTimelineControl` 静态 `StreamGeometry` 图层缓存；`DanmakuManager` 启动清理 >30 天未绑定高能事件并引入 `BoundedUniqueCounter` 有界独轮车去重；从 `MainWindowViewModel` 抽离 `WorkspaceFocusMuteCoordinator`；SQLite 合并建表迁移事务 + WAL `synchronous=NORMAL` 并清理慢测试探测超时，使 `Desktop.Tests` 由 123s 提速至 23s | `WorkspacePlayerManagerTests`、`RoomCatalogViewModelTests`、`AudioMeterLogicTests`、`SystemMetricsServiceTests`、`WaveformServiceTests`、`ClipTimelineViewLogicTests`、`HighlightEventRepositoryTests`、`BoundedUniqueCounterTests`、`WorkspaceFocusMuteCoordinatorTests`（+29） |

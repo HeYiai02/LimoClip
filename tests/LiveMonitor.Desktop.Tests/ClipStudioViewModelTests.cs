@@ -1183,7 +1183,7 @@ public sealed class ClipStudioViewModelTests
                 await viewModel.RefreshSessionsAsync();
 
                 // 旧实现：恢复选中项触发后台 OpenSessionAsync → 再次 LoadVideoRequested 且 ASR/选区被重置。
-                var reloaded = await WaitForAsync(() => loaded.Count > loadedBefore, TimeSpan.FromSeconds(3));
+                var reloaded = await WaitForAsync(() => loaded.Count > loadedBefore, TimeSpan.FromMilliseconds(300));
                 Assert.False(reloaded, "刷新场次列表不应重新加载已打开的视频。");
                 Assert.Equal(TimeSpan.FromMilliseconds(400), viewModel.InPoint);
                 Assert.Equal(TimeSpan.FromMilliseconds(1400), viewModel.OutPoint);
@@ -1264,7 +1264,7 @@ public sealed class ClipStudioViewModelTests
                 Assert.Equal(TimeSpan.FromMilliseconds(1400), viewModel.OutPoint);
                 Assert.Equal(TimeSpan.FromMilliseconds(800), viewModel.Position);
 
-                var reloaded = await WaitForAsync(() => loaded.Count > 1, TimeSpan.FromSeconds(3));
+                var reloaded = await WaitForAsync(() => loaded.Count > 1, TimeSpan.FromMilliseconds(300));
                 Assert.False(reloaded, "切换离线后刷新场次列表不应再次加载同一场次。");
                 Assert.Equal(finalVideoPath, viewModel.CurrentVideoPath);
                 Assert.Equal(TimeSpan.FromMilliseconds(400), viewModel.InPoint);

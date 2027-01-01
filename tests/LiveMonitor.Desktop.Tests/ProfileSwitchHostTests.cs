@@ -344,12 +344,12 @@ public sealed class ProfileSwitchHostTests
             .Select((roomId, index) => ($"pane-{index + 1}", viewModel.Rooms.Single(room => room.Room.RoomId == roomId).Id))
             .ToArray();
 
-    private static async Task ArrangeRoomsAsync(ViewModelTestHarness.ViewModelTestContext context)
-    {
-        await ViewModelTestHarness.AddRoomAsync(context, 1, "甲", roomId: "cs_host_1");
-        await ViewModelTestHarness.AddRoomAsync(context, 2, "乙", roomId: "cs_host_2");
-        await ViewModelTestHarness.AddRoomAsync(context, 3, "丙", roomId: "cs_host_3");
-    }
+    private static Task ArrangeRoomsAsync(ViewModelTestHarness.ViewModelTestContext context) =>
+        ArrangeRoomsWithoutStreamAsync(
+            context,
+            (1, "甲", "cs_host_1"),
+            (2, "乙", "cs_host_2"),
+            (3, "丙", "cs_host_3"));
 
     private static async Task AddRoomsToWorkspaceAsync(MainWindowViewModel viewModel, params string[] roomIds)
     {

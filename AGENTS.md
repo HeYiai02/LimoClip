@@ -5,7 +5,7 @@
 - LimoClip：Windows 桌面直播监控 / 录制 / 剪辑应用，技术栈 .NET 8 + Avalonia 11 + libmpv + 插件式平台适配（Bilibili / 斗鱼 / 抖音 / 虎牙 / Twitch / YouTube / 自定义清流）。
 - 解决方案：`LiveMonitor.sln`（`src/` 产品工程，`tests/` 五套 xUnit 测试）。
 - 架构说明：`ARCHITECTURE.md`；人工冒烟清单：`docs/qa-smoke-checklist.md`。
-- 当前交接状态与下一步路线图：`HANDOFF.md`；深度 Code Review 修复清单：`docs/LimoClip 深度 Code Review 修复与回归测试清单.md`（PR1、PR2、PR3 已完成；仅 `3.9` 可选的 `Desktop/ViewModels/` 目录搬迁按约定跳过）。
+- 当前交接状态与下一步路线图：`HANDOFF.md`；深度 Code Review 修复清单：`docs/LimoClip 深度 Code Review 修复与回归测试清单.md`（PR1、PR2、PR3 含 `3.9` `Desktop/ViewModels/` 领域目录归档均已完成）。
 
 ## 构建与测试（重要：本机没有全局 dotnet）
 
@@ -23,7 +23,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-dotnet.ps1 test 
 - 环境变量的作用：`DOTNET_ROOT=<解析到的 SDK 目录>`、`DOTNET_CLI_HOME=.dotnet-home`、`NUGET_PACKAGES=.nuget/packages`、`TEMP/TMP/APPDATA/LOCALAPPDATA` 都指到仓库内目录；否则 MSBuild 会因系统临时目录不可写报 `MSB1025`。
 - 离线构建：NuGet 包已还原在 `.nuget/packages`（`--no-restore` 即可编译）。**禁止新增 NuGet 包**，会破坏离线还原；确需新依赖先与维护者确认。
 - 第三方二进制（libmpv / yt-dlp / ffmpeg）在 `tools/`，不进 Git：`tools/ffmpeg/ffmpeg.exe` 是否存在决定大量媒体测试是否真跑（缺失时用例直接 `return`，xUnit 仍记 Passed）。CI 使用 `scripts/fetch-tools.ps1 -WithFfmpeg`。
-- 测试基线（v0.8.0 复核补丁后，Release）：5 套共 **3459 通过 / 0 失败** —— Danmaku 126、Platforms 909、Media 322、Data 38、Desktop 2064（Desktop 约 1.5 min）。
+- 测试基线（v0.8.0 复核补丁与运行期/结构优化后，Release）：5 套共 **3488 通过 / 0 失败** —— Danmaku 128、Platforms 909、Media 325、Data 39、Desktop 2087（Desktop 单跑约 23 s，五套并行总耗时约 30 s）。
 - 只跑单项目 / 单测类更快：
 
 ```powershell

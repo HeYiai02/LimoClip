@@ -270,4 +270,4 @@
 * **定位**：`src/LiveMonitor.Desktop/Services/PlayerReconnectPolicy.cs`、`src/LiveMonitor.Desktop/ViewModels/`
 * **修复动作**：
   - [x] 将播放器专用的 `ReconnectPolicy` 重命名为 `PlayerReconnectPolicy`（与 `DanmakuReconnectPolicy` 明确区分）。
-  - [ ] 按需将 `Desktop/ViewModels/` 下 59 个平铺文件按领域归入 `ClipStudio/`、`Settings/`、`Recording/`、`Workspace/` 子文件夹（保持文件内 `namespace LiveMonitor.Desktop.ViewModels;` 不变，零侵入免改全局引用；按本次约定跳过）。
+  - [x] 按需将 `Desktop/ViewModels/` 下平铺文件按领域归入 `ClipStudio/`、`Settings/`、`Recording/`、`Workspace/` 四组子目录（根目录仅保留跨领域通用格式化类 `PlatformBadgeFormat.cs` 与 `TimeCodeFormat.cs`；保持文件内 `namespace LiveMonitor.Desktop.ViewModels;` 不变，零侵入免改全局引用）。

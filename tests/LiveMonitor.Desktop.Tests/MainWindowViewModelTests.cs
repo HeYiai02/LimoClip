@@ -270,8 +270,12 @@ public sealed class MainWindowViewModelTests
             TestClassName,
             async context =>
             {
-                await ViewModelTestHarness.AddRoomAsync(context, 1, "移出目标", roomId: "cs_remove_1");
-                await ViewModelTestHarness.AddRoomAsync(context, 2, "保留房间", roomId: "cs_remove_2");
+                var room1 = await ViewModelTestHarness.AddRoomAsync(context, 1, "移出目标", roomId: "cs_remove_1");
+                var room2 = await ViewModelTestHarness.AddRoomAsync(context, 2, "保留房间", roomId: "cs_remove_2");
+                room1.RawUrl = string.Empty;
+                room2.RawUrl = string.Empty;
+                await context.Services.Rooms.UpdateAsync(room1);
+                await context.Services.Rooms.UpdateAsync(room2);
             },
             async (context, viewModel) =>
             {
@@ -573,9 +577,7 @@ public sealed class MainWindowViewModelTests
 
                 // 模拟焦点浮层处于有声态。
                 var focusPlayer = new StubWorkspacePlayer { IsMuted = false };
-                var activeFocusField = typeof(MainWindowViewModel).GetField("_activeFocusPlayer", BindingFlags.Instance | BindingFlags.NonPublic);
-                Assert.NotNull(activeFocusField);
-                activeFocusField!.SetValue(viewModel, focusPlayer);
+                viewModel.ActiveFocusPlayer = focusPlayer;
 
                 viewModel.ToggleMasterMute();
                 Assert.True(viewModel.IsMasterMuted);
@@ -595,7 +597,7 @@ public sealed class MainWindowViewModelTests
                 Assert.True(stubC.IsMuted);
 
                 // 解除全局静音：房间 A 与焦点浮层恢复有声，静音期间新加入的房间 C 保持静音。
-                activeFocusField.SetValue(viewModel, focusPlayer);
+                viewModel.ActiveFocusPlayer = focusPlayer;
                 viewModel.ToggleMasterMute();
                 var restoredA = viewModel.WorkspaceTiles.Single(tile => tile.LiveRoomId == roomA.Id);
                 Assert.False(restoredA.PlayerView!.IsMuted);

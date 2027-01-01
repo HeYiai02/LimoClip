@@ -156,37 +156,66 @@ public sealed class LiveMonitorDatabase
             await wal.ExecuteScalarAsync(ct);
         }
 
-        await using (var schema = connection.CreateCommand())
+        await using (var begin = connection.CreateCommand())
         {
-            schema.CommandText = Schema;
-            await schema.ExecuteNonQueryAsync(ct);
+            begin.CommandText = "BEGIN IMMEDIATE;";
+            await begin.ExecuteNonQueryAsync(ct);
         }
 
-        await EnsureColumnAsync(connection, "LayoutProfiles", "IsCustomLayout",
-            "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
-        await EnsureColumnAsync(connection, "LayoutSlots", "DefaultDanmakuVisible",
-            "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
-        await EnsureColumnAsync(connection, "HighlightEvents", "RecordingSessionId",
-            "TEXT", ct).ConfigureAwait(false);
-        await EnsureColumnAsync(connection, "HighlightEvents", "RecordingOffsetMs",
-            "INTEGER", ct).ConfigureAwait(false);
-        // V0.6-A：自定义清流允许为 HTTP(S) 直链附加 Referer / User-Agent 等请求头。
-        await EnsureColumnAsync(connection, "LiveRooms", "CustomHeadersJson",
-            "TEXT", ct).ConfigureAwait(false);
-
-        // 旧库的 HighlightEvents 在补列之前不能建该索引，因此放在 EnsureColumn 之后。
-        await using (var sessionIndex = connection.CreateCommand())
+        try
         {
-            sessionIndex.CommandText =
-                "CREATE INDEX IF NOT EXISTS IX_HighlightEvents_RecordingSessionId " +
-                "ON HighlightEvents(RecordingSessionId);";
-            await sessionIndex.ExecuteNonQueryAsync(ct);
+            await using (var schema = connection.CreateCommand())
+            {
+                schema.CommandText = Schema;
+                await schema.ExecuteNonQueryAsync(ct);
+            }
+
+            await EnsureColumnAsync(connection, "LayoutProfiles", "IsCustomLayout",
+                "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+            await EnsureColumnAsync(connection, "LayoutSlots", "DefaultDanmakuVisible",
+                "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+            await EnsureColumnAsync(connection, "HighlightEvents", "RecordingSessionId",
+                "TEXT", ct).ConfigureAwait(false);
+            await EnsureColumnAsync(connection, "HighlightEvents", "RecordingOffsetMs",
+                "INTEGER", ct).ConfigureAwait(false);
+            // V0.6-A：自定义清流允许为 HTTP(S) 直链附加 Referer / User-Agent 等请求头。
+            await EnsureColumnAsync(connection, "LiveRooms", "CustomHeadersJson",
+                "TEXT", ct).ConfigureAwait(false);
+
+            // 旧库的 HighlightEvents 在补列之前不能建该索引，因此放在 EnsureColumn 之后。
+            await using (var sessionIndex = connection.CreateCommand())
+            {
+                sessionIndex.CommandText =
+                    "CREATE INDEX IF NOT EXISTS IX_HighlightEvents_RecordingSessionId " +
+                    "ON HighlightEvents(RecordingSessionId);";
+                await sessionIndex.ExecuteNonQueryAsync(ct);
+            }
+
+            await using (var version = connection.CreateCommand())
+            {
+                version.CommandText = "PRAGMA user_version = 5;";
+                await version.ExecuteNonQueryAsync(ct);
+            }
+
+            await using (var commit = connection.CreateCommand())
+            {
+                commit.CommandText = "COMMIT;";
+                await commit.ExecuteNonQueryAsync(ct);
+            }
         }
-
-        await using (var version = connection.CreateCommand())
+        catch
         {
-            version.CommandText = "PRAGMA user_version = 5;";
-            await version.ExecuteNonQueryAsync(ct);
+            try
+            {
+                await using var rollback = connection.CreateCommand();
+                rollback.CommandText = "ROLLBACK;";
+                await rollback.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+
+            throw;
         }
     }
 
@@ -222,7 +251,7 @@ public sealed class LiveMonitorDatabase
         connection.Open();
 
         using var pragma = connection.CreateCommand();
-        pragma.CommandText = "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;";
+        pragma.CommandText = "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;";
         pragma.ExecuteNonQuery();
         return connection;
     }
